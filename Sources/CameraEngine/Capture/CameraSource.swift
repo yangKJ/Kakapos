@@ -63,6 +63,12 @@ private final class WeakMediaSourceDelegateBox {
 // 会话 mutation 在 sessionQueue，帧与 delegate 分支由 fence、准入 gate 和 delegateLock 约束。
 // 跨队列只传递持有生命周期的回调载荷；调用者不得跨执行域直接修改配置。
 public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMultiplexing, MediaFrameSourceNode, MediaSourceSnapshotProviding, @unchecked Sendable {
+    public struct CameraPhotoSessionCapabilities: Sendable {
+        public let photo: CameraPhotoCaptureCapabilities
+        public let zoom: CameraDisplayZoomProfile?
+        public let device: CameraDeviceSnapshot
+        public let previewOpticsRevision: UInt64
+    }
     public struct Snapshot: Equatable {
         public let state: CameraSessionState
         public let position: CameraPosition
@@ -461,6 +467,15 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     private var isSessionConfigured = false
     // 会话队列持有；同一设备在媒体服务恢复后也必须重放硬件意图。
     private var controlConfigurationRevision: UInt64 = 0
+    private var storedPreviewOpticsRevision: UInt64 = 0
+    private let previewOpticsRevisionLock = NSLock()
+    public var previewOpticsRevision: UInt64 {
+        previewOpticsRevisionLock.lock(); defer { previewOpticsRevisionLock.unlock() }
+        return storedPreviewOpticsRevision
+    }
+    private func invalidatePreviewOptics() {
+        previewOpticsRevisionLock.lock(); storedPreviewOpticsRevision &+= 1; previewOpticsRevisionLock.unlock()
+    }
     private let hardwareObservationLock = NSLock()
     private var cachedHardwareObservation: CameraHardwareObservation?
     private var hardwareObservationRequestedAt: Double = 0
@@ -752,7 +767,10 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     public func observePrimaryLensChanges(_ handler: @escaping @Sendable () -> Void) {
         sessionQueue.async {
             let controller = self.resolvedZoomController()
-            controller.onPrimaryLensChanged = handler
+            controller.onPrimaryLensChanged = { [weak self] in
+                self?.invalidatePreviewOptics()
+                handler()
+            }
             controller.observe()
         }
     }
@@ -920,31 +938,60 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     /// 只查询已配置输出的能力，不以硬件型号猜测支持范围。
     public func photoCaptureCapabilities() async -> CameraPhotoCaptureCapabilities {
         await withCheckedContinuation { continuation in
+            sessionQueue.async { continuation.resume(returning: self.photoCaptureCapabilitiesOnSessionQueue()) }
+        }
+    }
+
+    public func photoSessionCapabilities() async -> CameraPhotoSessionCapabilities {
+        await withCheckedContinuation { continuation in
             sessionQueue.async {
-                let device = self.videoInput?.device
-                let dimensions: [CGSize]
-                if #available(iOS 16.0, *) {
-                    dimensions = device?.activeFormat.supportedMaxPhotoDimensions.map {
-                        CGSize(width: Int($0.width), height: Int($0.height))
-                    } ?? []
-                } else { dimensions = [] }
-                let proRaw: Bool
-                if #available(iOS 14.3, *) { proRaw = self.photoOutput.isAppleProRAWSupported }
-                else { proRaw = false }
-                continuation.resume(returning: CameraPhotoCaptureCapabilities(
-                    supportsLivePhoto: self.photoOutput.isLivePhotoCaptureSupported,
-                    supportsBayerRAW: self.photoOutput.availableRawPhotoPixelFormatTypes.contains {
-                        if #available(iOS 14.3, *) { return AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
-                        return !proRaw
-                    }, supportsAppleProRAW: proRaw, supportedDimensions: dimensions,
-                    supportsHEIC: self.photoOutput.availablePhotoCodecTypes.contains(.hevc),
-                    supportsUncompressedProcessed: self.photoOutput.availablePhotoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA)))
+                continuation.resume(returning: CameraPhotoSessionCapabilities(
+                    photo: self.photoCaptureCapabilitiesOnSessionQueue(),
+                    zoom: self.deviceController.displayZoomProfile,
+                    device: self.deviceController.snapshot,
+                    previewOpticsRevision: self.previewOpticsRevision
+                ))
             }
         }
     }
 
+    private func photoCaptureCapabilitiesOnSessionQueue() -> CameraPhotoCaptureCapabilities {
+        let dimensions: [CGSize]
+        if #available(iOS 16.0, *) {
+            dimensions = videoInput?.device.activeFormat.supportedMaxPhotoDimensions.map {
+                CGSize(width: Int($0.width), height: Int($0.height))
+            } ?? []
+        } else {
+            dimensions = []
+        }
+        let proRaw: Bool
+        if #available(iOS 14.3, *) {
+            proRaw = photoOutput.isAppleProRAWSupported
+        } else {
+            proRaw = false
+        }
+        return CameraPhotoCaptureCapabilities(
+            supportsLivePhoto: photoOutput.isLivePhotoCaptureSupported,
+            supportsBayerRAW: photoOutput.availableRawPhotoPixelFormatTypes.contains {
+                if #available(iOS 14.3, *) { return AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+                return !proRaw
+            },
+            supportsAppleProRAW: proRaw,
+            supportedDimensions: dimensions,
+            supportsHEIC: photoOutput.availablePhotoCodecTypes.contains(.hevc),
+            supportsUncompressedProcessed: photoOutput.availablePhotoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA)
+        )
+    }
+
     /// 新请求路径没有当前视频帧回退；高质量捕获失败必须显式返回。
     public func capturePhoto(request: CameraPhotoCaptureRequest) async throws -> CameraPhotoCaptureArtifact {
+        try await capturePhoto(request: request, expectedPreviewOpticsRevision: nil)
+    }
+
+    public func capturePhoto(
+        request: CameraPhotoCaptureRequest,
+        expectedPreviewOpticsRevision: UInt64?
+    ) async throws -> CameraPhotoCaptureArtifact {
         let task = CameraPhotoTask<CameraPhotoCaptureArtifact>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -952,6 +999,9 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                 sessionQueue.async {
                     guard !task.isCancelled else { return }
                     do {
+                        if let expectedPreviewOpticsRevision, expectedPreviewOpticsRevision != self.previewOpticsRevision {
+                            throw CancellationError()
+                        }
                         guard self.currentActiveRunGeneration() != nil, self.isSessionConfigured, self.session.isRunning,
                               self.photoOutput.connections.contains(where: { $0.isEnabled }) else { throw CameraPhotoCaptureError.sessionUnavailable }
                         guard self.nativePhotoRequests.count < 2 else { throw CameraPhotoCaptureError.tooManyRequests }
@@ -1012,11 +1062,14 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                             settings.livePhotoMovieFileURL = request.resourceURL(task.resourceID, suffix: ".mov")
                         }
                         let uniqueID = settings.uniqueID
+                        let readiness: String?
+                        if #available(iOS 17.0, *) { readiness = String(describing: self.photoOutput.captureReadiness) } else { readiness = nil }
                         guard let delegate = self.registerNativePhotoRequest(
                             request,
                             uniqueID: uniqueID,
                             task: task,
-                            requestedPixelDimensions: requestedPixelDimensions
+                            requestedPixelDimensions: requestedPixelDimensions,
+                            readinessAtSubmission: readiness
                         ) else { return }
                         // 原生照片输出独立于预览连接；界面锁定方向时仍按当前握持方向保存。
                         if let connection = self.photoOutput.connection(with: .video) {
@@ -1028,6 +1081,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                                 connection.isVideoMirrored = false
                             }
                         }
+                        delegate.markSubmitted()
                         self.photoOutput.capturePhoto(with: settings, delegate: delegate)
                     } catch { task.finish(.failure(error)) }
                 }
@@ -1039,14 +1093,16 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         _ request: CameraPhotoCaptureRequest,
         uniqueID: Int64,
         task: CameraPhotoTask<CameraPhotoCaptureArtifact>,
-        requestedPixelDimensions: CGSize? = nil
+        requestedPixelDimensions: CGSize? = nil,
+        readinessAtSubmission: String? = nil
     ) -> NativePhotoRequestDelegate? {
         let delegate = NativePhotoRequestDelegate(
             request: request,
             hardwareObservation: deviceController.hardwareObservation(at: .photoRequest),
             requestedPixelDimensions: requestedPixelDimensions,
             primaryDeviceTypeAtRequest: deviceController.primaryPhotoDeviceType,
-            resourceID: task.resourceID
+            resourceID: task.resourceID,
+            readinessAtSubmission: readinessAtSubmission
         ) { result in
             self.sessionQueue.async { self.nativePhotoRequests.removeValue(forKey: uniqueID) }
             if !task.finish(result.mapError { $0 as Error }), task.isCancelled, case .success(let artifact) = result {
@@ -1422,6 +1478,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     }
 
     private func replaceVideoInput(position: CameraPosition) throws {
+        invalidatePreviewOptics()
         try configureTransaction {
             if let previous = self.videoInput { self.session.removeInput(previous); self.videoInput = nil }
             try self.configureVideoInput(position: position)
@@ -1754,6 +1811,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                 frameIndex: frameIndex,
                 captureObservation: mediaType == .video ? previewHardwareObservation() : nil,
                 receivedHostTimeSeconds: ProcessInfo.processInfo.systemUptime,
+                cameraOpticsRevision: mediaType == .video ? previewOpticsRevision : nil,
                 userInfo: [
                     MetadataKey.mediaType: mediaType.rawValue,
                     MetadataKey.cameraPosition: String(describing: currentPosition),
@@ -1932,6 +1990,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         runLock.lock()
         defer { runLock.unlock() }
         return runLifecycle.begin {
+            invalidatePreviewOptics()
             framesAreReady = false; earliestFrameTime = nil
             setLastVideoSampleBuffer(nil)
             observerIngressGate.reset()

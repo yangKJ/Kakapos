@@ -59,6 +59,28 @@ public struct CameraPhotoCaptureCapabilities: Sendable {
     public let supportsUncompressedProcessed: Bool
 }
 
+public struct CameraPhotoCaptureTiming: Sendable {
+    public let submittedAt: UInt64?
+    public let didCaptureAt: UInt64?
+    public let processedAt: UInt64?
+    public let fileDataReadyAt: UInt64?
+    public let resourceReadyAt: UInt64?
+    public let finishedAt: UInt64?
+    public let readinessAtSubmission: String?
+
+    public init(submittedAt: UInt64? = nil, didCaptureAt: UInt64? = nil, processedAt: UInt64? = nil,
+                fileDataReadyAt: UInt64? = nil, resourceReadyAt: UInt64? = nil, finishedAt: UInt64? = nil,
+                readinessAtSubmission: String? = nil) {
+        self.submittedAt = submittedAt
+        self.didCaptureAt = didCaptureAt
+        self.processedAt = processedAt
+        self.fileDataReadyAt = fileDataReadyAt
+        self.resourceReadyAt = resourceReadyAt
+        self.finishedAt = finishedAt
+        self.readinessAtSubmission = readinessAtSubmission
+    }
+}
+
 /// 每种照片资源独立持有原始元数据与拍摄事实，不混用RAW和处理后照片。
 public struct CameraPhotoCaptureArtifact: @unchecked Sendable {
     public let requestID: UUID
@@ -67,6 +89,15 @@ public struct CameraPhotoCaptureArtifact: @unchecked Sendable {
     public let livePhotoMovieURL: URL?
     public let livePhotoKeyTime: CMTime?
     public let captureFailure: CameraPhotoCaptureError?
+    public let timing: CameraPhotoCaptureTiming?
+
+    public init(requestID: UUID, processedPhoto: CameraPhotoCaptureResource?, rawPhoto: CameraPhotoCaptureResource?,
+                livePhotoMovieURL: URL?, livePhotoKeyTime: CMTime?, captureFailure: CameraPhotoCaptureError?,
+                timing: CameraPhotoCaptureTiming? = nil) {
+        self.requestID = requestID; self.processedPhoto = processedPhoto; self.rawPhoto = rawPhoto
+        self.livePhotoMovieURL = livePhotoMovieURL; self.livePhotoKeyTime = livePhotoKeyTime
+        self.captureFailure = captureFailure; self.timing = timing
+    }
 }
 
 extension CameraPhotoCaptureRequest {
@@ -89,6 +120,12 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
     private var keyTime: CMTime?
     private var failure: CameraPhotoCaptureError?
     private var completed = false
+    private var submittedAt: UInt64?
+    private var didCaptureAt: UInt64?
+    private var processedAt: UInt64?
+    private var fileDataReadyAt: UInt64?
+    private var resourceReadyAt: UInt64?
+    private let readinessAtSubmission: String?
     #if DEBUG
     var _beforePublishingPhotoForTesting: (() -> Void)?
     var _beforeCompletionForTesting: (() -> Void)?
@@ -100,6 +137,7 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
         requestedPixelDimensions: CGSize? = nil,
         primaryDeviceTypeAtRequest: String? = nil,
         resourceID: UUID = UUID(),
+        readinessAtSubmission: String? = nil,
         finish: @escaping @Sendable (Result<CameraPhotoCaptureArtifact, CameraPhotoCaptureError>) -> Void
     ) {
         self.request = request
@@ -108,6 +146,7 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
         self.requestedPixelDimensions = requestedPixelDimensions
         self.primaryDeviceTypeAtRequest = primaryDeviceTypeAtRequest
         self.finish = finish
+        self.readinessAtSubmission = readinessAtSubmission
     }
 
     private let requestedPixelDimensions: CGSize?
@@ -119,12 +158,29 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
         lock.unlock()
         guard accepts else { return }
         if let error { recordFailure(.captureFailed(error.localizedDescription)); return }
+        let processedAtNow = DispatchTime.now().uptimeNanoseconds
+        if !photo.isRawPhoto {
+            lock.lock()
+            processedAt = processedAtNow
+            lock.unlock()
+        }
         guard let data = photo.fileDataRepresentation() else { recordFailure(.missingResource); return }
+        if !photo.isRawPhoto {
+            lock.lock()
+            fileDataReadyAt = DispatchTime.now().uptimeNanoseconds
+            lock.unlock()
+        }
         receivePhoto(data: data, metadata: photo.metadata, isRaw: photo.isRawPhoto,
             resolvedFlashEnabled: photo.resolvedSettings.isFlashEnabled, timestamp: photo.timestamp.seconds,
             resolvedPhotoPixelDimensions: photo.resolvedSettings.photoDimensions,
             resolvedRawPixelDimensions: photo.resolvedSettings.rawPhotoDimensions,
             sourceDeviceType: photo.sourceDeviceType.map(\.rawValue))
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        lock.lock()
+        didCaptureAt = DispatchTime.now().uptimeNanoseconds
+        lock.unlock()
     }
 
     func receivePhoto(
@@ -169,6 +225,11 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
             try FileManager.default.createDirectory(at: request.outputDirectory, withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
             resource.publish(at: url, retainingData: request.retainsEncodedData)
+            if !isRaw {
+                lock.lock()
+                resourceReadyAt = DispatchTime.now().uptimeNanoseconds
+                lock.unlock()
+            }
         } catch let error as CameraPhotoCaptureError { problem = error }
         catch { problem = .captureFailed(error.localizedDescription) }
         #if DEBUG
@@ -225,6 +286,12 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
 
     func terminate(_ error: CameraPhotoCaptureError) { finishCapture(error: error) }
 
+    func markSubmitted() {
+        lock.lock()
+        submittedAt = DispatchTime.now().uptimeNanoseconds
+        lock.unlock()
+    }
+
     func finishCapture(error: CameraPhotoCaptureError? = nil) {
         lock.lock()
         guard !completed else {
@@ -239,9 +306,12 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
             || (request.includesLivePhoto && (movieURL == nil || keyTime == nil))
         let problem = error ?? failure ?? (missing ? .missingResource : nil)
         let result: Result<CameraPhotoCaptureArtifact, CameraPhotoCaptureError>
+        let timing = CameraPhotoCaptureTiming(submittedAt: submittedAt, didCaptureAt: didCaptureAt,
+            processedAt: processedAt, fileDataReadyAt: fileDataReadyAt, resourceReadyAt: resourceReadyAt,
+            finishedAt: DispatchTime.now().uptimeNanoseconds, readinessAtSubmission: readinessAtSubmission)
         if processedPhoto != nil || rawPhoto != nil || movieURL != nil {
             result = .success(CameraPhotoCaptureArtifact(requestID: request.id, processedPhoto: processedPhoto,
-                rawPhoto: rawPhoto, livePhotoMovieURL: movieURL, livePhotoKeyTime: keyTime, captureFailure: problem))
+                rawPhoto: rawPhoto, livePhotoMovieURL: movieURL, livePhotoKeyTime: keyTime, captureFailure: problem, timing: timing))
         } else { result = .failure(problem ?? .missingResource) }
         let callback = finish
         deliveredMovieURL = movieURL

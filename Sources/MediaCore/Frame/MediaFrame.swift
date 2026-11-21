@@ -27,6 +27,8 @@ public struct FrameMetadata: @unchecked Sendable {
     /// 摄像头设备状态观测；来源时钟与媒体PTS分别保留，不宣称逐帧传感器EXIF。
     public var captureObservation: CameraHardwareObservation?
     public var receivedHostTimeSeconds: Double?
+    /// 采集回调处观测到的预览光学 revision；它是状态边界标记，不是传感器镜头证明。
+    public var cameraOpticsRevision: UInt64?
     public var userInfo: [String: Any]
 
     public init(
@@ -38,6 +40,7 @@ public struct FrameMetadata: @unchecked Sendable {
         format: FrameFormat? = nil,
         captureObservation: CameraHardwareObservation? = nil,
         receivedHostTimeSeconds: Double? = nil,
+        cameraOpticsRevision: UInt64? = nil,
         userInfo: [String: Any] = [:]
     ) {
         self.presentationTime = presentationTime
@@ -48,6 +51,7 @@ public struct FrameMetadata: @unchecked Sendable {
         self.format = format
         self.captureObservation = captureObservation
         self.receivedHostTimeSeconds = receivedHostTimeSeconds
+        self.cameraOpticsRevision = cameraOpticsRevision
         self.userInfo = userInfo
     }
 }
