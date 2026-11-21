@@ -105,6 +105,7 @@ public struct CameraCapabilitySnapshot: Equatable, Sendable, Codable {
 public struct CameraDeviceSnapshot: Equatable, Sendable {
     public let position: CameraPosition
     public let zoomFactor: CGFloat
+    public let displayZoomFactor: CGFloat
     public let lensPosition: Float?
     public let exposureBias: Float?
     public let iso: Float?
@@ -128,6 +129,7 @@ public struct CameraDeviceSnapshot: Equatable, Sendable {
     public init(
         position: CameraPosition,
         zoomFactor: CGFloat,
+        displayZoomFactor: CGFloat? = nil,
         lensPosition: Float?,
         exposureBias: Float?,
         iso: Float? = nil,
@@ -150,6 +152,7 @@ public struct CameraDeviceSnapshot: Equatable, Sendable {
     ) {
         self.position = position
         self.zoomFactor = zoomFactor
+        self.displayZoomFactor = displayZoomFactor ?? zoomFactor
         self.lensPosition = lensPosition
         self.exposureBias = exposureBias
         self.iso = iso

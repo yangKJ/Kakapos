@@ -19,12 +19,15 @@ final class CameraZoomController: NSObject, @unchecked Sendable {
     var onApplied: (@Sendable (CGFloat, Bool, Bool) -> Void)?
     private var observation: NSKeyValueObservation?
     private var rampObservation: NSKeyValueObservation?
+    private var primaryLensObservation: NSKeyValueObservation?
+    var onPrimaryLensChanged: (@Sendable () -> Void)?
     private var observedDeviceID: String?
     private var lastPublishedAt: TimeInterval = 0
     private var systemControl: AnyObject?
     private var systemRange: ClosedRange<CGFloat>?
     private var systemDeviceID: String?
     private var systemTitle = "Zoom"
+    private var systemUsesDisplayValues = false
 
     init(
         queue: DispatchQueue,
@@ -44,8 +47,18 @@ final class CameraZoomController: NSObject, @unchecked Sendable {
         guard let current = device(), current.uniqueID != observedDeviceID else { return }
         observation = nil
         rampObservation = nil
+        primaryLensObservation = nil
         observedDeviceID = current.uniqueID
         let identity = current.uniqueID
+        if #available(iOS 15.0, macCatalyst 15.0, tvOS 17.0, *), current.isVirtualDevice {
+            primaryLensObservation = current.observe(\.activePrimaryConstituent, options: [.new]) { [weak self] _, _ in
+                guard let self else { return }
+                self.queue.async { [weak self] in
+                    guard let self, self.device()?.uniqueID == identity else { return }
+                    self.onPrimaryLensChanged?()
+                }
+            }
+        }
         observation = current.observe(\.videoZoomFactor, options: [.new]) { [weak self] _, _ in
             guard let self else { return }
             self.queue.async { [weak self] in
@@ -86,9 +99,11 @@ final class CameraZoomController: NSObject, @unchecked Sendable {
         _ = try? freeze()
         observation = nil
         rampObservation = nil
+        primaryLensObservation = nil
         observedDeviceID = nil
         configureSystemControl(range: nil)
         onApplied = nil
+        onPrimaryLensChanged = nil
     }
 
     func publish(system: Bool, force: Bool = false, final: Bool = false) {
@@ -99,7 +114,7 @@ final class CameraZoomController: NSObject, @unchecked Sendable {
         onApplied?(device.videoZoomFactor, system, final)
         #if os(iOS) && !targetEnvironment(macCatalyst)
         if #available(iOS 18.0, *), let slider = systemControl as? AVCaptureSlider {
-            let value = Float(device.videoZoomFactor)
+            let value = Float(systemUsesDisplayValues ? (controls.displayZoomFactor(forRaw: device.videoZoomFactor)) : device.videoZoomFactor)
             if abs(slider.value - value) > 0.001 { slider.value = value }
         }
         #endif
@@ -116,14 +131,15 @@ final class CameraZoomController: NSObject, @unchecked Sendable {
         if !enabled { systemInteractionActive = false }
     }
 
-    func configureSystemControl(range: ClosedRange<CGFloat>?, title: String = "Zoom") {
+    func configureSystemControl(range: ClosedRange<CGFloat>?, title: String = "Zoom", displayValues: Bool = false) {
         #if os(iOS) && !targetEnvironment(macCatalyst)
         if #available(iOS 18.0, *) {
             guard let session else { return }
             let identity = device()?.uniqueID
-            guard systemRange != range || systemDeviceID != identity || systemTitle != title else { return }
+            guard systemRange != range || systemDeviceID != identity || systemTitle != title || systemUsesDisplayValues != displayValues else { return }
             systemRange = range
             systemTitle = title
+            systemUsesDisplayValues = displayValues
             systemDeviceID = identity
             if let owned = systemControl as? AVCaptureControl, session.controls.contains(where: { $0 === owned }) {
                 session.removeControl(owned)
@@ -141,12 +157,17 @@ final class CameraZoomController: NSObject, @unchecked Sendable {
                 in: Float(range.lowerBound)...Float(range.upperBound)
             )
             slider.isEnabled = gate.isEnabled
-            slider.value = Float(device.videoZoomFactor)
-            slider.prominentValues = [1, 2, 3, 5].filter { range.contains(CGFloat($0)) }.map(Float.init)
+            slider.value = Float(displayValues ? (controls.displayZoomFactor(forRaw: device.videoZoomFactor)) : device.videoZoomFactor)
+            let prominent = displayValues ? (controls.displayZoomProfile?.nativeStops ?? []) : [1, 2, 3, 5]
+            slider.prominentValues = prominent.filter { range.contains($0) }.map(Float.init)
             slider.setActionQueue(queue) { [weak self] value in
                 guard let self, self.device()?.uniqueID == identity, self.gate.issue() != nil else { return }
                 self.systemInteractionActive = true
-                _ = try? self.controls.setZoomFactor(CGFloat(value))
+                if displayValues {
+                    _ = try? self.controls.setDisplayZoomFactor(CGFloat(value))
+                } else {
+                    _ = try? self.controls.setZoomFactor(CGFloat(value))
+                }
                 self.publish(system: true, force: true)
             }
             guard session.canAddControl(slider) else { return }

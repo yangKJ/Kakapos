@@ -14,6 +14,33 @@ public enum CameraPhotoCaptureOrigin: String, Codable, Sendable {
     case nativePhoto, videoFrame
 }
 
+/// 同一张照片在请求、AVFoundation 解析和最终编码层的尺寸证据。
+public struct CameraPhotoCaptureObservation: Codable, Equatable, Sendable {
+    public let requestedPixelDimensions: CGSize?
+    public let resolvedPhotoPixelDimensions: CGSize?
+    public let resolvedRawPixelDimensions: CGSize?
+    public let encodedPixelDimensions: CGSize
+    public let sourceDeviceType: String?
+    /// 触发拍摄请求时采样的实体主用镜头。系统仍可能在实际曝光时切换。
+    public let primaryDeviceTypeAtRequest: String?
+
+    public init(
+        requestedPixelDimensions: CGSize? = nil,
+        resolvedPhotoPixelDimensions: CGSize? = nil,
+        resolvedRawPixelDimensions: CGSize? = nil,
+        encodedPixelDimensions: CGSize,
+        sourceDeviceType: String? = nil,
+        primaryDeviceTypeAtRequest: String? = nil
+    ) {
+        self.requestedPixelDimensions = requestedPixelDimensions
+        self.resolvedPhotoPixelDimensions = resolvedPhotoPixelDimensions
+        self.resolvedRawPixelDimensions = resolvedRawPixelDimensions
+        self.encodedPixelDimensions = encodedPixelDimensions
+        self.sourceDeviceType = sourceDeviceType
+        self.primaryDeviceTypeAtRequest = primaryDeviceTypeAtRequest
+    }
+}
+
 /// 单张资源的观测值，原始日期字符串不在采集层猜测时区或转换为UTC。
 public struct CameraPhotoCaptureFacts: Codable, Equatable, Sendable {
     public enum FlashSource: String, Codable, Sendable {
@@ -125,6 +152,7 @@ public struct CameraPhotoCaptureResource: @unchecked Sendable {
     public let origin: CameraPhotoCaptureOrigin
     public let isRaw: Bool
     public let facts: CameraPhotoCaptureFacts
+    public let captureObservation: CameraPhotoCaptureObservation?
 
     public init(
         encodedData: Data,
@@ -134,7 +162,12 @@ public struct CameraPhotoCaptureResource: @unchecked Sendable {
         requestedFlashMode: Int? = nil,
         resolvedFlashEnabled: Bool? = nil,
         photoTimestampSeconds: Double? = nil,
-        hardwareObservation: CameraHardwareObservation? = nil
+        hardwareObservation: CameraHardwareObservation? = nil,
+        requestedPixelDimensions: CGSize? = nil,
+        resolvedPhotoPixelDimensions: CGSize? = nil,
+        resolvedRawPixelDimensions: CGSize? = nil,
+        sourceDeviceType: String? = nil,
+        primaryDeviceTypeAtRequest: String? = nil
     ) throws {
         guard let source = CGImageSourceCreateWithData(encodedData as CFData, nil),
               let type = CGImageSourceGetType(source),
@@ -152,6 +185,19 @@ public struct CameraPhotoCaptureResource: @unchecked Sendable {
         }
         self.origin = origin
         self.isRaw = isRaw
+        if requestedPixelDimensions != nil || resolvedPhotoPixelDimensions != nil
+            || resolvedRawPixelDimensions != nil || sourceDeviceType != nil || primaryDeviceTypeAtRequest != nil {
+            captureObservation = CameraPhotoCaptureObservation(
+                requestedPixelDimensions: requestedPixelDimensions,
+                resolvedPhotoPixelDimensions: resolvedPhotoPixelDimensions,
+                resolvedRawPixelDimensions: resolvedRawPixelDimensions,
+                encodedPixelDimensions: pixelDimensions,
+                sourceDeviceType: sourceDeviceType,
+                primaryDeviceTypeAtRequest: primaryDeviceTypeAtRequest
+            )
+        } else {
+            captureObservation = nil
+        }
         facts = CameraPhotoCaptureFacts(
             metadata: metadata,
             requestedFlashMode: requestedFlashMode,

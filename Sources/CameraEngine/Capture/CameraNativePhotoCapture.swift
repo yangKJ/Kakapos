@@ -97,14 +97,21 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
     init(
         request: CameraPhotoCaptureRequest,
         hardwareObservation: CameraHardwareObservation?,
+        requestedPixelDimensions: CGSize? = nil,
+        primaryDeviceTypeAtRequest: String? = nil,
         resourceID: UUID = UUID(),
         finish: @escaping @Sendable (Result<CameraPhotoCaptureArtifact, CameraPhotoCaptureError>) -> Void
     ) {
         self.request = request
         self.resourceID = resourceID
         self.hardwareObservation = hardwareObservation
+        self.requestedPixelDimensions = requestedPixelDimensions
+        self.primaryDeviceTypeAtRequest = primaryDeviceTypeAtRequest
         self.finish = finish
     }
+
+    private let requestedPixelDimensions: CGSize?
+    private let primaryDeviceTypeAtRequest: String?
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         lock.lock()
@@ -114,7 +121,10 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
         if let error { recordFailure(.captureFailed(error.localizedDescription)); return }
         guard let data = photo.fileDataRepresentation() else { recordFailure(.missingResource); return }
         receivePhoto(data: data, metadata: photo.metadata, isRaw: photo.isRawPhoto,
-            resolvedFlashEnabled: photo.resolvedSettings.isFlashEnabled, timestamp: photo.timestamp.seconds)
+            resolvedFlashEnabled: photo.resolvedSettings.isFlashEnabled, timestamp: photo.timestamp.seconds,
+            resolvedPhotoPixelDimensions: photo.resolvedSettings.photoDimensions,
+            resolvedRawPixelDimensions: photo.resolvedSettings.rawPhotoDimensions,
+            sourceDeviceType: photo.sourceDeviceType.map(\.rawValue))
     }
 
     func receivePhoto(
@@ -122,7 +132,10 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
         metadata: [String: Any],
         isRaw: Bool,
         resolvedFlashEnabled: Bool,
-        timestamp: Double
+        timestamp: Double,
+        resolvedPhotoPixelDimensions: CMVideoDimensions? = nil,
+        resolvedRawPixelDimensions: CMVideoDimensions? = nil,
+        sourceDeviceType: String? = nil
     ) {
         lock.lock()
         let accepts = !completed
@@ -133,7 +146,12 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
             resource = try CameraPhotoCaptureResource(encodedData: data, metadata: metadata,
                 origin: .nativePhoto, isRaw: isRaw, requestedFlashMode: request.flashMode.rawValue,
                 resolvedFlashEnabled: resolvedFlashEnabled, photoTimestampSeconds: timestamp,
-                hardwareObservation: hardwareObservation)
+                hardwareObservation: hardwareObservation,
+                requestedPixelDimensions: requestedPixelDimensions,
+                resolvedPhotoPixelDimensions: resolvedPhotoPixelDimensions.flatMap(Self.positiveSize),
+                resolvedRawPixelDimensions: resolvedRawPixelDimensions.flatMap(Self.positiveSize),
+                sourceDeviceType: sourceDeviceType,
+                primaryDeviceTypeAtRequest: primaryDeviceTypeAtRequest)
         } catch { recordFailure(.missingResource); return }
         var problem: CameraPhotoCaptureError?
         do {
@@ -165,6 +183,11 @@ final class NativePhotoRequestDelegate: NSObject, AVCapturePhotoCaptureDelegate,
         if failure == nil { failure = problem }
         if isRaw { rawPhoto = resource } else { processedPhoto = resource }
         lock.unlock()
+    }
+
+    private static func positiveSize(_ dimensions: CMVideoDimensions) -> CGSize? {
+        guard dimensions.width > 0, dimensions.height > 0 else { return nil }
+        return CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
     }
 
     private func recordFailure(_ error: CameraPhotoCaptureError) {

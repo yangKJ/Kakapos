@@ -672,6 +672,34 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         }
     }
 
+    public func displayZoomProfile() async -> CameraDisplayZoomProfile? {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async { continuation.resume(returning: self.deviceController.displayZoomProfile) }
+        }
+    }
+
+    public func updateDisplayZoomFactor(_ factor: CGFloat, rampRate: Float? = nil) async throws -> CameraDeviceSnapshot {
+        guard factor.isFinite, factor > 0 else { throw CameraDeviceControlError.invalidZoomFactor(factor) }
+        guard let revision = zoomRequestGate.issue() else { throw CancellationError() }
+        return try await withCheckedThrowingContinuation { continuation in
+            sessionQueue.async {
+                guard self.zoomRequestGate.accepts(revision) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                do {
+                    guard let profile = self.deviceController.displayZoomProfile else {
+                        throw CameraDeviceControlError.deviceUnavailable
+                    }
+                    let display = min(max(factor, profile.range.lowerBound), profile.range.upperBound)
+                    let raw = profile.rawZoomFactor(forDisplay: display)
+                    let snapshot = try self.resolvedZoomController().update(raw, rampRate: rampRate)
+                    continuation.resume(returning: snapshot)
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
     /// 关闭时先拒绝旧请求，再在同一队列内停止并冻结实际倍率。
     public func setZoomInteractionEnabled(_ enabled: Bool) async throws -> CameraDeviceSnapshot {
         let revision = zoomRequestGate.setEnabled(enabled)
@@ -708,9 +736,34 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         }
     }
 
+    public func observeAppliedDisplayZoom(_ handler: @escaping @Sendable (_ factor: CGFloat, _ isSystemControl: Bool, _ isFinal: Bool) -> Void) {
+        sessionQueue.async {
+            let controller = self.resolvedZoomController()
+            controller.onApplied = { [weak self] raw, system, final in
+                let display = self?.deviceController.displayZoomFactor(forRaw: raw) ?? raw
+                handler(display, system, final)
+            }
+            controller.observe()
+            controller.publish(system: false, force: true)
+        }
+    }
+
+    /// 系统报告虚拟设备的主用镜头改变时，在同一会话队列通知调用方。
+    public func observePrimaryLensChanges(_ handler: @escaping @Sendable () -> Void) {
+        sessionQueue.async {
+            let controller = self.resolvedZoomController()
+            controller.onPrimaryLensChanged = handler
+            controller.observe()
+        }
+    }
+
     /// range 为 nil 时撤下本源创建的控件，既有消费者默认没有系统调焦控件。
     public func configureSystemZoomControl(range: ClosedRange<CGFloat>?, title: String = "Zoom") {
         sessionQueue.async { self.resolvedZoomController().configureSystemControl(range: range, title: title) }
+    }
+
+    public func configureSystemDisplayZoomControl(range: ClosedRange<CGFloat>?, title: String = "Zoom") {
+        sessionQueue.async { self.resolvedZoomController().configureSystemControl(range: range, title: title, displayValues: true) }
     }
 
     /// 只控制视频流，图层和连接继续用于坐标换算。默认开启。
@@ -929,6 +982,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                             }
                             settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
                         } else { settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec]) }
+                        var requestedPixelDimensions: CGSize?
                         if #available(iOS 16.0, *) {
                             let supported = self.videoInput?.device.activeFormat.supportedMaxPhotoDimensions.sorted {
                                 Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
@@ -938,7 +992,9 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                                 throw CameraPhotoCaptureError.sessionUnavailable
                             }
                             if self.photoOutput.maxPhotoDimensions.width != maximum.width || self.photoOutput.maxPhotoDimensions.height != maximum.height { self.photoOutput.maxPhotoDimensions = maximum }
-                            settings.maxPhotoDimensions = request.maximumDimensions ? maximum : standard
+                            let requested = request.maximumDimensions ? maximum : standard
+                            settings.maxPhotoDimensions = requested
+                            requestedPixelDimensions = CGSize(width: Int(requested.width), height: Int(requested.height))
                         }
                         guard request.flashMode == .off || self.photoOutput.supportedFlashModes.contains(request.flashMode) else {
                             throw CameraPhotoCaptureError.incompatibleCombination
@@ -956,7 +1012,12 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                             settings.livePhotoMovieFileURL = request.resourceURL(task.resourceID, suffix: ".mov")
                         }
                         let uniqueID = settings.uniqueID
-                        guard let delegate = self.registerNativePhotoRequest(request, uniqueID: uniqueID, task: task) else { return }
+                        guard let delegate = self.registerNativePhotoRequest(
+                            request,
+                            uniqueID: uniqueID,
+                            task: task,
+                            requestedPixelDimensions: requestedPixelDimensions
+                        ) else { return }
                         // 原生照片输出独立于预览连接；界面锁定方向时仍按当前握持方向保存。
                         if let connection = self.photoOutput.connection(with: .video) {
                             if connection.isVideoOrientationSupported {
@@ -977,10 +1038,16 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     private func registerNativePhotoRequest(
         _ request: CameraPhotoCaptureRequest,
         uniqueID: Int64,
-        task: CameraPhotoTask<CameraPhotoCaptureArtifact>
+        task: CameraPhotoTask<CameraPhotoCaptureArtifact>,
+        requestedPixelDimensions: CGSize? = nil
     ) -> NativePhotoRequestDelegate? {
-        let delegate = NativePhotoRequestDelegate(request: request,
-            hardwareObservation: deviceController.hardwareObservation(at: .photoRequest), resourceID: task.resourceID) { result in
+        let delegate = NativePhotoRequestDelegate(
+            request: request,
+            hardwareObservation: deviceController.hardwareObservation(at: .photoRequest),
+            requestedPixelDimensions: requestedPixelDimensions,
+            primaryDeviceTypeAtRequest: deviceController.primaryPhotoDeviceType,
+            resourceID: task.resourceID
+        ) { result in
             self.sessionQueue.async { self.nativePhotoRequests.removeValue(forKey: uniqueID) }
             if !task.finish(result.mapError { $0 as Error }), task.isCancelled, case .success(let artifact) = result {
                 NativePhotoRequestDelegate.discard(artifact, request: request, resourceID: task.resourceID)

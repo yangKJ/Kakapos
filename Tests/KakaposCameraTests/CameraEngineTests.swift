@@ -8,6 +8,17 @@ import ImageIO
 @testable import KakaposCamera
 
 final class CameraEngineTests: XCTestCase {
+    func testDisplayZoomUsesTheActualWideLensAnchor() {
+        typealias Profile = CameraDisplayZoomProfile
+        XCTAssertEqual(Profile.mainLensMultiplier(index: 1, switchOverFactors: [2, 6]), 0.5)
+        XCTAssertEqual(Profile.mainLensMultiplier(index: 0, switchOverFactors: [3]), 1)
+        XCTAssertNil(Profile.mainLensMultiplier(index: 2, switchOverFactors: [3]))
+
+        let profile = Profile(range: 0.5...5, nativeStops: [0.5, 1, 3], multiplier: 0.5)
+        XCTAssertEqual(profile.rawZoomFactor(forDisplay: 3), 6)
+        XCTAssertEqual(profile.displayZoomFactor(forRaw: 2), 1)
+    }
+
     func testPhotoHardwareBindingSurvivesResourceFactsEncoding() throws {
         let observation = CameraHardwareObservation(point: .photoRequest, hostTimeSeconds: 123,
             iso: 100, minimumISO: 50, exposureSeconds: 0.02, exposureBiasEV: 0, fNumber: 1.8,
@@ -94,6 +105,10 @@ final class CameraEngineTests: XCTestCase {
             ]
         ]
         let processed = try CameraPhotoCaptureResource(encodedData: photoFixture(width: 40, height: 30), metadata: processedMetadata, origin: .nativePhoto)
+        let requested = CGSize(width: 4000, height: 3000)
+        let observed = try CameraPhotoCaptureResource(encodedData: photoFixture(width: 40, height: 30), metadata: [:], origin: .nativePhoto, requestedPixelDimensions: requested)
+        XCTAssertNotEqual(observed.captureObservation?.requestedPixelDimensions, observed.pixelDimensions)
+        XCTAssertEqual(observed.captureObservation?.encodedPixelDimensions, observed.pixelDimensions)
         var raw = try CameraPhotoCaptureResource(encodedData: photoFixture(width: 80, height: 60), metadata: [:], origin: .nativePhoto, isRaw: true)
         raw.publish(at: URL(fileURLWithPath: "/tmp/capture.dng"), retainingData: false)
         XCTAssertEqual(processed.pixelDimensions, CGSize(width: 40, height: 30))

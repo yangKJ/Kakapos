@@ -33,6 +33,26 @@ public enum CameraDeviceControlError: Error, LocalizedError, Equatable {
 }
 
 public final class CameraDeviceController {
+    public struct DisplayZoomProfile: Equatable, Sendable {
+        public let range: ClosedRange<CGFloat>
+        public let nativeStops: [CGFloat]
+        private let multiplier: CGFloat
+
+        init(range: ClosedRange<CGFloat>, nativeStops: [CGFloat], multiplier: CGFloat = 1) {
+            self.range = range
+            self.nativeStops = nativeStops
+            self.multiplier = multiplier
+        }
+
+        public func rawZoomFactor(forDisplay factor: CGFloat) -> CGFloat { factor / multiplier }
+        public func displayZoomFactor(forRaw factor: CGFloat) -> CGFloat { factor * multiplier }
+
+        static func mainLensMultiplier(index: Int, switchOverFactors: [CGFloat]) -> CGFloat? {
+            let anchors = [CGFloat(1)] + switchOverFactors
+            guard anchors.indices.contains(index), anchors[index].isFinite, anchors[index] > 0 else { return nil }
+            return 1 / anchors[index]
+        }
+    }
     public typealias DeviceProvider = () -> AVCaptureDevice?
     public typealias PositionProvider = () -> CameraPosition
 
@@ -69,6 +89,7 @@ public final class CameraDeviceController {
             return CameraDeviceSnapshot(
                 position: positionProvider(),
                 zoomFactor: 1,
+                displayZoomFactor: 1,
                 lensPosition: nil,
                 exposureBias: nil,
                 iso: nil,
@@ -81,7 +102,7 @@ public final class CameraDeviceController {
                 focusMode: nil,
                 exposureMode: nil,
                 whiteBalanceMode: nil,
-                activeDeviceType: preferredDeviceType?.description,
+                activeDeviceType: nil,
                 subjectAreaMonitoringEnabled: false,
                 isAdjustingFocus: false,
                 isAdjustingExposure: false,
@@ -99,6 +120,7 @@ public final class CameraDeviceController {
         return CameraDeviceSnapshot(
             position: positionProvider(),
             zoomFactor: device.videoZoomFactor,
+            displayZoomFactor: displayZoomFactor(for: device),
             lensPosition: device.isFocusModeSupported(.locked) ? device.lensPosition : nil,
             exposureBias: device.exposureTargetBias,
             iso: device.iso,
@@ -111,7 +133,7 @@ public final class CameraDeviceController {
             focusMode: CameraFocusMode(device.focusMode),
             exposureMode: CameraExposureMode(device.exposureMode),
             whiteBalanceMode: CameraWhiteBalanceMode(device.whiteBalanceMode),
-            activeDeviceType: preferredDeviceType?.description ?? device.deviceType.rawValue,
+            activeDeviceType: device.deviceType.rawValue,
             subjectAreaMonitoringEnabled: device.isSubjectAreaChangeMonitoringEnabled,
             isAdjustingFocus: device.isAdjustingFocus,
             isAdjustingExposure: device.isAdjustingExposure,
@@ -132,6 +154,15 @@ public final class CameraDeviceController {
             String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
         }
     }()
+
+    var primaryPhotoDeviceType: String? {
+        guard let device = deviceProvider() else { return nil }
+        guard device.isVirtualDevice else { return device.deviceType.rawValue }
+        if #available(iOS 15.0, macCatalyst 15.0, tvOS 17.0, *) {
+            return device.activePrimaryConstituent?.deviceType.rawValue
+        }
+        return nil
+    }
 
     func hardwareObservation(at point: CameraHardwareObservation.Point) -> CameraHardwareObservation? {
         guard let device = deviceProvider() else { return nil }
@@ -195,6 +226,23 @@ public final class CameraDeviceController {
         return (minimum * multiplier)...(maximum * multiplier)
     }
 
+    public var displayZoomProfile: DisplayZoomProfile? {
+        guard let device = deviceProvider() else { return nil }
+        let multiplier = displayZoomMultiplier(for: device)
+        let minimum = device.minAvailableVideoZoomFactor
+        let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, device.activeFormat.videoMaxZoomFactor))
+        let stops = nativeZoomStops(for: device).map { $0 * multiplier }
+            .filter { $0 >= minimum * multiplier && $0 <= maximum * multiplier }
+        let uniqueStops = stops.reduce(into: [CGFloat]()) { result, value in
+            if result.allSatisfy({ abs($0 - value) > 0.001 }) { result.append(value) }
+        }.sorted()
+        return DisplayZoomProfile(
+            range: (minimum * multiplier)...(maximum * multiplier),
+            nativeStops: uniqueStops,
+            multiplier: multiplier
+        )
+    }
+
     /// 输入与范围均为界面倍率；返回快照继续记录实际设备倍率。
     @discardableResult
     public func setDisplayZoomFactor(_ factor: CGFloat) throws -> CameraDeviceSnapshot {
@@ -216,7 +264,37 @@ public final class CameraDeviceController {
             if multiplier.isFinite, multiplier > 0 { return multiplier }
         }
         #endif
+        #if os(iOS) || os(tvOS) || targetEnvironment(macCatalyst)
+        if #available(iOS 13, macCatalyst 14, tvOS 17, *), device.isVirtualDevice,
+           let wideIndex = device.constituentDevices.firstIndex(where: { $0.deviceType == .builtInWideAngleCamera }) {
+            let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+            if let multiplier = DisplayZoomProfile.mainLensMultiplier(index: wideIndex, switchOverFactors: switchOvers) {
+                return multiplier
+            }
+        }
+        #endif
         return 1
+    }
+
+    private func displayZoomFactor(for device: AVCaptureDevice) -> CGFloat {
+        device.videoZoomFactor * displayZoomMultiplier(for: device)
+    }
+
+    func displayZoomFactor(forRaw factor: CGFloat) -> CGFloat {
+        deviceProvider().map { factor * displayZoomMultiplier(for: $0) } ?? factor
+    }
+
+    private func nativeZoomStops(for device: AVCaptureDevice) -> [CGFloat] {
+        var values: [CGFloat] = [1]
+        #if os(iOS) || os(tvOS) || targetEnvironment(macCatalyst)
+        if #available(iOS 13, macCatalyst 14, tvOS 17, *) {
+            values += device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+        }
+        #endif
+        if #available(iOS 16, macOS 13, macCatalyst 16, tvOS 17, *) {
+            values += device.activeFormat.secondaryNativeResolutionZoomFactors
+        }
+        return values.filter { $0.isFinite && $0 > 0 }
     }
 
     @discardableResult
@@ -512,4 +590,6 @@ public final class CameraDeviceController {
         return snapshot
     }
 }
+
+public typealias CameraDisplayZoomProfile = CameraDeviceController.DisplayZoomProfile
 #endif
