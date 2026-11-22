@@ -124,6 +124,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         public static let cameraPosition = "kakapos.camera.position"
         public static let sessionState = "kakapos.camera.session-state"
         public static let deviceOrientation = "kakapos.camera.device-orientation"
+        public static let deviceOrientationRawValue = "kakapos.camera.device-orientation-raw-value"
         public static let mirrored = "kakapos.camera.mirrored"
         public static let captureKind = "kakapos.camera.capture-kind"
         public static let depthDelivered = "kakapos.camera.depth-delivered"
@@ -434,6 +435,13 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         finishPhoto(delivery, error: error)
     }
     private var nativePhotoRequests: [Int64: NativePhotoRequestDelegate] = [:]
+    /// 会话进入终态时先从槽位摘除，再让 delegate 以终态路径收束，保留已发布资源。
+    private func terminateNativePhotoRequests(_ error: CameraPhotoCaptureError) {
+        guard !nativePhotoRequests.isEmpty else { return }
+        let requests = Array(nativePhotoRequests.values)
+        nativePhotoRequests.removeAll()
+        requests.forEach { $0.terminate(error) }
+    }
     private var storedMetadataOutput: AVCaptureMetadataOutput?
     private var metadataOutput: AVCaptureMetadataOutput? {
         get { frameDeliveryFence.lock(); defer { frameDeliveryFence.unlock() }; return storedMetadataOutput }
@@ -823,6 +831,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         guard let terminalGeneration = beginTerminalIfNeeded() else { return }
         let terminalDelegates = CameraCallbackTransfer(mediaSourceDelegatesSnapshot())
         sessionQueue.async {
+            self.terminateNativePhotoRequests(.sessionUnavailable)
             self.zoomController?.invalidate()
             self.setCaptureConnectionsEnabled(false)
             self.setLastVideoSampleBuffer(nil)
@@ -1272,6 +1281,10 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         sessionQueue.async { self.switchPositionOnSessionQueue(to: position, generation: generation) }
     }
     var _nativePhotoRequestCountForTesting: Int { onSessionQueueSync { nativePhotoRequests.count } }
+
+    func _terminateNativePhotoRequestsForTesting() {
+        onSessionQueueSync { terminateNativePhotoRequests(.sessionUnavailable) }
+    }
     func _registerPhotoTaskForTesting(_ request: CameraPhotoCaptureRequest, uniqueID: Int64,
         task: CameraPhotoTask<CameraPhotoCaptureArtifact>) -> NativePhotoRequestDelegate? {
         onSessionQueueSync { registerNativePhotoRequest(request, uniqueID: uniqueID, task: task) }
@@ -1817,6 +1830,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                     MetadataKey.cameraPosition: String(describing: currentPosition),
                     MetadataKey.sessionState: String(describing: state),
                     MetadataKey.deviceOrientation: String(describing: currentOrientation),
+                    MetadataKey.deviceOrientationRawValue: currentOrientation.rawValue,
                     MetadataKey.mirrored: configuration.effectiveMirroringValue(for: currentPosition),
                     MetadataKey.captureKind: mediaType == .video ? "video" : "audio"
                 ]
@@ -2239,6 +2253,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
 
     private func finishRuntimeFailure(_ error: Error) {
         guard let terminalGeneration = beginTerminalIfNeeded() else { return }
+        terminateNativePhotoRequests(.sessionUnavailable)
         publish(.runtimeError(isRecoverable: false, description: error.localizedDescription))
         setCaptureConnectionsEnabled(false)
         setLastVideoSampleBuffer(nil)
@@ -2255,6 +2270,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
 
     private func handleSessionInterruption(isRecordingActive: Bool) {
         guard currentActiveRunGeneration() != nil, lifecycle.canBeginInterruption else { return }
+        terminateNativePhotoRequests(.sessionUnavailable)
         if !isPaused {
             isPaused = true
             shouldResumeAfterInterruption = true
