@@ -6,7 +6,7 @@
 //
 
 import Foundation
-@_spi(KakaposRecording) import KakaposMediaCore
+@_spi(KakaposRecording) @_spi(KakaposCameraPreview) import KakaposMediaCore
 import KakaposVideo
 import AVFoundation
 
@@ -140,6 +140,7 @@ public final class RecordingPipeline {
     public let source: MediaSource
     public let recorderSink: RecorderSink
     public let pipeline: MediaPipeline
+    var maximumDurationFinishedHandler: (() -> Void)?
     /// 视频在录制链中的有效在途上限，独立于音频预算。
     public let maximumInFlightVideoFrames: Int
 
@@ -343,6 +344,7 @@ public final class RecordingPipeline {
             recorderSink.maximumDuration = camera.configuration.video.maximumCaptureDuration
             recorderSink.trimsCaptureStartupAudio = true
             videoCapacity = min(videoCapacity, max(1, camera.configuration.maximumInFlightFrameCount))
+            previewSink?.setFrameDeliveryCondition { [weak camera] in camera?.acceptsPreviewDelivery($0) ?? true }
         }
         #endif
         self.maximumInFlightVideoFrames = videoCapacity
@@ -367,9 +369,12 @@ public final class RecordingPipeline {
         recorderSink.recordingDidCommit = { [weak mediaPipeline] in
             mediaPipeline?.finishDiscardingPendingSourceFrames()
         }
-        recorderSink.maximumDurationReachedHandler = { [weak mediaPipeline, weak recorderSink] in
-            if let mediaPipeline { mediaPipeline.finishDiscardingPendingSourceFrames() }
-            else { recorderSink?.finishRecording { _ in } }
+        recorderSink.maximumDurationReachedHandler = { [weak self, weak recorderSink] in
+            guard let self else { recorderSink?.finishRecording { _ in }; return }
+            self.pipeline.finishDiscardingPendingSourceFrames()
+            if let handler = self.maximumDurationFinishedHandler {
+                self.pipeline.stop { _ in handler() }
+            }
         }
     }
 

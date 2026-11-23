@@ -65,6 +65,7 @@ final class CameraFrameIngressGate {
     struct Token: Hashable {
         let generation: UInt64
         let identifier: UInt64
+        let deliveryRevision: UInt64
     }
 
     private let lock = NSLock()
@@ -73,6 +74,7 @@ final class CameraFrameIngressGate {
     private var mediaKinds: [Token: CameraFrameIngressMediaKind] = [:]
     private var acceptingFrames = false
     private var generation: UInt64 = 0
+    private var deliveryRevision: UInt64 = 0
     private var nextIdentifier: UInt64 = 0
     private var remainingBranchesByToken: [Token: Int] = [:]
     private var highWaterMark = 0
@@ -148,7 +150,7 @@ final class CameraFrameIngressGate {
             return nil
         }
         nextIdentifier &+= 1
-        let token = Token(generation: generation, identifier: nextIdentifier)
+        let token = Token(generation: generation, identifier: nextIdentifier, deliveryRevision: deliveryRevision)
         remainingBranchesByToken[token] = max(1, branchCount)
         mediaKinds[token] = mediaKind
         if mediaKind == .audio { audioHighWaterMark = max(audioHighWaterMark, count + 1) }
@@ -163,10 +165,18 @@ final class CameraFrameIngressGate {
         return acceptingFrames && expectedGeneration == generation
     }
 
+    /// 保留运行代际和在途预算，直到每个旧帧实际归还自己的名额。
+    func invalidateDeliveries() {
+        lock.lock()
+        deliveryRevision &+= 1
+        lock.unlock()
+    }
+
     func isActive(_ token: Token) -> Bool {
         lock.lock()
         let isActive = acceptingFrames
             && token.generation == generation
+            && token.deliveryRevision == deliveryRevision
             && remainingBranchesByToken[token] != nil
         lock.unlock()
         return isActive

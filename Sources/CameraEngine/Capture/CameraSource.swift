@@ -490,13 +490,22 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     // 会话队列持有；同一设备在媒体服务恢复后也必须重放硬件意图。
     private var controlConfigurationRevision: UInt64 = 0
     private var storedPreviewOpticsRevision: UInt64 = 0
+    private var mediaResetPreviewRevision: UInt64 = 0
     private let previewOpticsRevisionLock = NSLock()
     public var previewOpticsRevision: UInt64 {
         previewOpticsRevisionLock.lock(); defer { previewOpticsRevisionLock.unlock() }
         return storedPreviewOpticsRevision
     }
-    private func invalidatePreviewOptics() {
-        previewOpticsRevisionLock.lock(); storedPreviewOpticsRevision &+= 1; previewOpticsRevisionLock.unlock()
+    private func invalidatePreviewOptics(dueToMediaServicesReset: Bool = false) {
+        previewOpticsRevisionLock.lock()
+        storedPreviewOpticsRevision &+= 1
+        if dueToMediaServicesReset { mediaResetPreviewRevision = storedPreviewOpticsRevision }
+        previewOpticsRevisionLock.unlock()
+    }
+    func acceptsPreviewDelivery(_ metadata: FrameMetadata) -> Bool {
+        guard let revision = metadata.cameraOpticsRevision else { return true }
+        previewOpticsRevisionLock.lock(); defer { previewOpticsRevisionLock.unlock() }
+        return revision >= mediaResetPreviewRevision
     }
     private let hardwareObservationLock = NSLock()
     private var cachedHardwareObservation: CameraHardwareObservation?
@@ -1289,6 +1298,10 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         onSessionQueueSync { handleNativeSessionStop(observedGeneration: currentActiveRunGeneration()) }
     }
 
+    func _invalidateMediaResetFramesForTesting() {
+        onSessionQueueSync { _ = invalidateFramesForMediaServicesReset() }
+    }
+
     func _terminateNativePhotoRequestsForTesting() {
         onSessionQueueSync { terminateNativePhotoRequests(.sessionUnavailable) }
     }
@@ -1929,7 +1942,10 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             return
         }
         processingQueue.async {
-            guard self.frameIngressGate.isActive(ingressToken) else { return }
+            guard self.frameIngressGate.isActive(ingressToken) else {
+                self.frameIngressGate.completeBranch(for: ingressToken)
+                return
+            }
             CameraFrameDistributor.deliver(frameTransfer.value, source: self,
                 delegates: self.mediaSourceDelegatesSnapshot(delivery: .processing), output: self.outputNode,
                 shouldContinue: { self.frameIngressGate.isActive(ingressToken) },
@@ -2281,18 +2297,21 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         }
     }
 
+    private func invalidateFramesForMediaServicesReset() -> UInt64? {
+        frameDeliveryFence.lock(); defer { frameDeliveryFence.unlock() }
+        guard let runGeneration = currentActiveRunGeneration() else { return nil }
+        setFramesReady(false, minimumTime: nil)
+        invalidatePreviewOptics(dueToMediaServicesReset: true)
+        observerIngressGate.invalidateDeliveries()
+        frameIngressGate.invalidateDeliveries()
+        return runGeneration
+    }
+
     private func handleRuntimeError(_ notification: Notification) {
         let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
         let isRecoverable = error?.domain == AVFoundationErrorDomain && error?.code == AVError.mediaServicesWereReset.rawValue
         if isRecoverable {
-            frameDeliveryFence.lock()
-            let runGeneration = currentActiveRunGeneration()
-            if runGeneration != nil {
-                // 正在重建的会话不能继续交付旧画面，也不能按旧预览的光学状态拍照。
-                setFramesReady(false, minimumTime: nil)
-                invalidatePreviewOptics()
-            }
-            frameDeliveryFence.unlock()
+            let runGeneration = invalidateFramesForMediaServicesReset()
             publish(.runtimeError(isRecoverable: true, description: error?.localizedDescription))
             guard let runGeneration,
                   authorizationStatus == .authorized else { return }

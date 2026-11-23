@@ -175,6 +175,7 @@ public final class PreviewSink: MediaSink {
             convertedFrameCount: counts.2, callbackLatencyP95: p95)
     }
     private var isCallbackScheduled = false
+    private var acceptsFrameDelivery: ((FrameMetadata) -> Bool)?
     private var finishRequested = false
     private var finishCompletions: [(Result<Void, Error>) -> Void] = []
 
@@ -258,9 +259,15 @@ public final class PreviewSink: MediaSink {
         return (convertedFrameCount, coalescedFrameCount)
     }
 
+    @_spi(KakaposCameraPreview) public func setFrameDeliveryCondition(_ condition: @escaping (FrameMetadata) -> Bool) {
+        lock.lock()
+        acceptsFrameDelivery = condition
+        lock.unlock()
+    }
+
     public func consume(_ frame: MediaFrame, completion: @escaping (Result<Void, Error>) -> Void) {
         lock.lock()
-        if state == .finished || state == .cancelled || finishRequested {
+        if state == .finished || state == .cancelled || finishRequested || acceptsFrameDelivery?(frame.metadata) == false {
             lock.unlock()
             completion(.success(()))
             return
@@ -380,28 +387,30 @@ public final class PreviewSink: MediaSink {
     private func drainLatestCallback() {
         lock.lock()
         let callback = (state == .finished || state == .cancelled) ? nil : pendingCallback
+        let canRender = callback.map { acceptsFrameDelivery?($0.frame.metadata) != false } ?? false
         pendingCallback = nil
         lock.unlock()
-        if let callback {
+        if let callback, canRender {
             do {
                 let image = handler == nil ? nil : try self.image(for: callback.frame, version: callback.version)
                 deliveryFence.lock()
                 lock.lock()
                 let accepts = state != .cancelled && state != .finished && callback.version == lastFrameVersion
+                    && acceptsFrameDelivery?(callback.frame.metadata) != false
                 if accepts { recordCallbackDelivery(callback.frame) }
                 else if state != .cancelled, state != .finished { coalescedFrameCount += 1 }
                 lock.unlock()
                 if accepts {
                     frameHandler?(callback.frame)
                     lock.lock()
-                    let stillAccepts = state != .cancelled && state != .finished
+                    let stillAccepts = state != .cancelled && state != .finished && acceptsFrameDelivery?(callback.frame.metadata) != false
                     lock.unlock()
                     if stillAccepts, let image { handler?(image, callback.frame.metadata) }
                 }
                 deliveryFence.unlock()
                 callback.completion(.success(()))
             } catch { callback.completion(.failure(error)) }
-        }
+        } else { callback?.completion(.success(())) }
         lock.lock()
         let shouldFinish = finishRequested && pendingCallback == nil
         let shouldContinue = pendingCallback != nil && state != .finished && state != .cancelled

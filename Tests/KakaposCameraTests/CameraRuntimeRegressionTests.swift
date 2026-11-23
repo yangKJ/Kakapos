@@ -10,6 +10,27 @@ import XCTest
 @testable import KakaposCamera
 
 final class CameraRuntimeRegressionTests: XCTestCase {
+    func testResetDeliveryFencePreservesRunAndInFlightBudget() throws {
+        let gate = CameraFrameIngressGate(maximumInFlightFrameCount: 1, maximumInFlightAudioFrameCount: 1)
+        let generation = gate.reset()
+        let video = try XCTUnwrap(gate.admit(mediaKind: .video, branchCount: 2))
+        let audio = try XCTUnwrap(gate.admit(mediaKind: .audio, branchCount: 1))
+        gate.invalidateDeliveries()
+        XCTAssertTrue(gate.acceptsFrames(in: generation))
+        XCTAssertFalse(gate.isActive(video))
+        XCTAssertFalse(gate.isActive(audio))
+        XCTAssertNil(gate.admit(mediaKind: .video, branchCount: 1))
+        XCTAssertNil(gate.admit(mediaKind: .audio, branchCount: 1))
+        gate.completeBranch(for: video)
+        XCTAssertEqual(gate.snapshot.inFlightVideoFrameCount, 1)
+        gate.completeBranch(for: video)
+        gate.completeBranch(for: audio)
+        let current = try XCTUnwrap(gate.admit(mediaKind: .video, branchCount: 1))
+        XCTAssertTrue(gate.isActive(current))
+        gate.completeBranch(for: video)
+        XCTAssertTrue(gate.isActive(current))
+    }
+
     func testIngressCapacitySeparatesAudioAndVideoDrops() {
         let gate = CameraFrameIngressGate(maximumInFlightFrameCount: 1, maximumInFlightAudioFrameCount: 1)
         gate.reset()

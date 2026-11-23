@@ -6,7 +6,7 @@
 //
 
 import Foundation
-import KakaposMediaCore
+@_spi(KakaposCameraPreview) import KakaposMediaCore
 import KakaposVideo
 import AVFoundation
 
@@ -126,6 +126,7 @@ public final class CameraPreviewController {
                 controlsSourceLifecycle: controlsSourceLifecycle,
                 handler: handler ?? { _, _ in }
             )
+            pipeline.previewSink.setFrameDeliveryCondition { [weak source] in source?.acceptsPreviewDelivery($0) ?? true }
             self.previewSink = CameraPreviewSink(sink: pipeline.previewSink)
             self.previewPipeline = pipeline
         }
@@ -149,6 +150,7 @@ public final class CameraPreviewController {
         } else {
             let pipeline = PreviewPipeline(source: source, processors: processors, callbackQueue: callbackQueue,
                 controlsSourceLifecycle: controlsSourceLifecycle, frameHandler: frameHandler)
+            pipeline.previewSink.setFrameDeliveryCondition { [weak source] in source?.acceptsPreviewDelivery($0) ?? true }
             self.previewSink = CameraPreviewSink(sink: pipeline.previewSink)
             self.previewPipeline = pipeline
         }

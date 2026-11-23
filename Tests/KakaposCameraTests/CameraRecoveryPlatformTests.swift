@@ -497,3 +497,80 @@ private final class RecoveryDelegate: MediaSourceDelegate {
     func mediaSourceDidFinish(_ source: MediaSource) {}
 }
 #endif
+
+#if DEBUG && canImport(UIKit) && !os(watchOS)
+extension CameraRecoveryPlatformTests {
+    @MainActor
+    func testMediaResetDropsQueuedSourceAndProcessedPreviewFrames() async throws {
+        let source = try CameraRecoveryAcceptance.source(synthetic: true)
+        let oldRevision = source.previewOpticsRevision
+        let sourceFrame = expectation(description: "宿主只收到重置后的源帧")
+        let renderedFrame = expectation(description: "宿主只收到重置后的处理预览帧")
+        source.frameHandler = { frame in
+            XCTAssertNotEqual(frame.metadata.cameraOpticsRevision, oldRevision)
+            sourceFrame.fulfill()
+        }
+        let controller = CameraPreviewController(source: source, controlsSourceLifecycle: false, frameHandler: { frame in
+            XCTAssertNotEqual(frame.metadata.cameraOpticsRevision, oldRevision)
+            renderedFrame.fulfill()
+        })
+        let preview = try XCTUnwrap(controller.previewPipeline?.previewSink)
+        let sample = try CameraRecoveryAcceptance.frame()
+        let discarded = expectation(description: "已排队的旧处理预览正常归还")
+        preview.consume(SampleBufferFrame(sampleBuffer: sample,
+            metadata: .init(presentationTime: .zero, cameraOpticsRevision: oldRevision))) { result in
+                if case .failure(let error) = result { XCTFail("\(error)") }
+                discarded.fulfill()
+            }
+        source._emitForTesting(sampleBuffer: sample, mediaType: .video)
+        XCTAssertEqual(source._observerIngressSnapshotForTesting.inFlightFrameCount, 1)
+        source._invalidateMediaResetFramesForTesting()
+        await fulfillment(of: [discarded], timeout: 2)
+        XCTAssertEqual(source._observerIngressSnapshotForTesting.inFlightFrameCount, 0)
+        XCTAssertEqual(preview.deliverySnapshot.deliveredFrameCount, 0)
+
+        source._setStateForTesting(.running)
+        source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(1), mediaType: .video)
+        preview.consume(SampleBufferFrame(sampleBuffer: sample,
+            metadata: .init(presentationTime: .zero, cameraOpticsRevision: source.previewOpticsRevision))) { _ in }
+        await fulfillment(of: [sourceFrame, renderedFrame], timeout: 2)
+        XCTAssertEqual(preview.deliverySnapshot.deliveredFrameCount, 1)
+    }
+
+    @MainActor
+    func testSharedRecordingDurationStopsOnlyItsOwnPreviewAndCapture() async throws {
+        for independentPreview in [false, true] {
+            let directory = try CameraRecoveryAcceptance.directory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let engine = try CameraEngine(configuration: .init(captureMode: .videoWithoutAudio,
+                automaticallyRequestsAuthorization: false,
+                video: .init(dimensions: CGSize(width: 64, height: 64), maximumCaptureDuration: CMTime(value: 1, timescale: 20))))
+            engine.source._detachNativeNotificationsForTesting()
+            engine.source.setNativePreviewEnabled(false)
+            engine.source._setStateForTesting(.running)
+            defer { engine.cancel() }
+            let sharedPreview = PreviewSink(frameHandler: { _ in })
+            let recording = try engine.startSharedRecording(outputURL: directory.appendingPathComponent("shared.mp4"), previewSink: sharedPreview)
+            let independentFrames = RecoveryValue(0)
+            let preview: CameraPreviewController? = independentPreview ? engine.makePreviewController(frameHandler: { _ in
+                independentFrames.update { $0 += 1 }
+            }) : nil
+            preview?.start()
+            engine.source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(0), mediaType: .video)
+            try await CameraRecoveryAcceptance.wait("共享预览首帧") { sharedPreview.deliverySnapshot.deliveredFrameCount == 1 }
+            engine.source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(1.0 / 30), mediaType: .video)
+            try await CameraRecoveryAcceptance.wait("录制自动完成") { recording.pipeline.state == .finished && sharedPreview.snapshot.state == .finished }
+            XCTAssertNotNil(recording.recordedClip)
+            if let preview {
+                let before = independentFrames.value
+                XCTAssertEqual(engine.source.state, .running)
+                XCTAssertEqual(preview.state, .running)
+                engine.source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(1), mediaType: .video)
+                try await CameraRecoveryAcceptance.wait("独立预览继续收帧") { independentFrames.value > before }
+            } else {
+                try await CameraRecoveryAcceptance.wait("只有共享预览时停止采集") { engine.source.state == .stopped }
+            }
+        }
+    }
+}
+#endif

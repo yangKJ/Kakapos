@@ -60,7 +60,7 @@ public final class CameraEngine {
     private var recordingEventObserver: UUID?
     private var previewRecipe: PreviewRecipe?
     private var creatingRecording = false
-    private var deferredRecordingStop: CameraRecordingController?
+    private var deferredRecordingStop: (controller: CameraRecordingController, preservePreview: Bool)?
     private var previewNeedsReplacement = false
     var _beforePublishingRecordingForTesting: (() -> Void)?
 
@@ -211,14 +211,10 @@ public final class CameraEngine {
         defer {
             controllersLock.lock()
             creatingRecording = false
-            let preview: CameraPreviewController?
-            if let pending = deferredRecordingStop, storedRecordingController === pending {
-                previewNeedsReplacement = true; preview = storedPreviewController
-                source.stop()
-            } else { preview = nil }
+            let pending = deferredRecordingStop
             deferredRecordingStop = nil
             controllersLock.unlock()
-            preview?.stop()
+            if let pending { stopCaptureAfterRecording(pending.controller, preservePreview: pending.preservePreview) }
         }
         return try body(previous)
     }
@@ -317,6 +313,7 @@ public final class CameraEngine {
     }
 
     /// 同一处理结果供录制和只读预览使用；不同配方继续使用独立控制器。
+    /// 自动到达录制时限后，独立预览继续运行；只有共享预览时结束本次采集。
     @discardableResult
     public func startSharedRecording(
         outputURL: URL,
@@ -330,6 +327,9 @@ public final class CameraEngine {
                 processors: processors, recorderConfiguration: source.recorderConfiguration, controlsSourceLifecycle: false,
                 sharingPreview: previewSink, frameProcessingTimeout: frameProcessingTimeout)
             let controller = CameraRecordingController(existingPipeline: pipeline)
+            pipeline.maximumDurationFinishedHandler = { [weak self, weak controller] in
+                if let controller { self?.stopCaptureAfterRecording(controller, preservePreview: true) }
+            }
             previewController?.previewPipeline?.cancel()
             previewController = nil
             previewRecipe = nil
@@ -349,21 +349,31 @@ public final class CameraEngine {
             return
         }
         recordingController.stopRecording { [weak self, weak recordingController] result in
-            if let self {
-                self.controllersLock.lock()
-                var preview: CameraPreviewController?
-                if self.storedRecordingController === recordingController {
-                    if self.creatingRecording { self.deferredRecordingStop = recordingController }
-                    else {
-                        self.previewNeedsReplacement = true; preview = self.storedPreviewController
-                        self.source.stop()
-                    }
-                }
-                self.controllersLock.unlock()
-                preview?.stop()
-            }
+            if let recordingController { self?.stopCaptureAfterRecording(recordingController, preservePreview: false) }
             completion(result)
         }
+    }
+
+    private func stopCaptureAfterRecording(_ controller: CameraRecordingController, preservePreview: Bool) {
+        controllersLock.lock()
+        guard storedRecordingController === controller else { controllersLock.unlock(); return }
+        if creatingRecording {
+            // 并发的显式停录优先于只结束共享采集的自动收尾。
+            if deferredRecordingStop?.preservePreview != false {
+                deferredRecordingStop = (controller, preservePreview)
+            }
+            controllersLock.unlock()
+            return
+        }
+        let preview = storedPreviewController
+        if preservePreview, let preview, [.running, .paused].contains(preview.state) {
+            controllersLock.unlock()
+            return
+        }
+        previewNeedsReplacement = true
+        source.stop()
+        controllersLock.unlock()
+        preview?.stop()
     }
 
     public func cancelRecording() {
