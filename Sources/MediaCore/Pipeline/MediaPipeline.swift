@@ -237,9 +237,11 @@ public final class MediaPipeline: @unchecked Sendable {
 
     private let sourceAdapter: MediaSourceNodeAdapter
     private let controlsSourceLifecycle: Bool
+    private let sourceDrainTimeout: TimeInterval?
     private let stateQueue = DispatchQueue(label: "com.condy.kakapos.media-pipeline.state")
     private let lifecycleLock = NSLock()
     private var hasFinished = false
+    private var sourceDrainWatchdog: DispatchWorkItem?
     private var terminalResult: Result<Void, Error>?
     private var stopCompletions: [(Result<Void, Error>) -> Void] = []
     private var acceptsSourceCallbacks = false
@@ -260,12 +262,14 @@ public final class MediaPipeline: @unchecked Sendable {
         maximumInFlightAudioFrameCount: Int? = nil,
         processesAudioFrames: Bool = true,
         acceptsAudioFrames: Bool = true,
-        frameProcessingTimeout: TimeInterval? = nil
+        frameProcessingTimeout: TimeInterval? = nil,
+        sourceDrainTimeout: TimeInterval? = nil
     ) {
         self.source = source
         self.chain = MediaProcessorChain(processors: processors, sinks: sinks)
         self.sourceAdapter = MediaSourceNodeAdapter(source: source)
         self.controlsSourceLifecycle = controlsSourceLifecycle
+        self.sourceDrainTimeout = sourceDrainTimeout.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         self.sourceAdapter.acceptsAudioFrames = acceptsAudioFrames
         self.chain.node.processorNode.processesAudioFrames = processesAudioFrames
         self.chain.node.processorNode.frameProcessingTimeout = frameProcessingTimeout
@@ -277,6 +281,9 @@ public final class MediaPipeline: @unchecked Sendable {
         }
         self.sourceAdapter.finishHandler = { [weak self] in
             self?.finishChain()
+        }
+        self.sourceAdapter.sourceFinishRequestedHandler = { [weak self] in
+            self?.armSourceDrainWatchdog()
         }
         self.sourceAdapter.frameHandler = { [weak self] frame in
             guard let self, self.canAcceptSourceCallbacks() else { return }
@@ -332,6 +339,7 @@ public final class MediaPipeline: @unchecked Sendable {
     public func stop() {
         guard transitionIfNeeded(from: [.idle, .running, .paused], to: .finishing) else { return }
         rejectFurtherSourceCallbacks()
+        armSourceDrainWatchdog()
         if controlsSourceLifecycle { source.stop() }
         markSourceFinished()
     }
@@ -366,19 +374,37 @@ public final class MediaPipeline: @unchecked Sendable {
     /// 异步 sink 的持久化或编码失败进入同一个失败终态。
     public func fail(with error: Error) { failChain(with: error) }
 
-    private func failChain(with error: Error, cancelChain: Bool = true) {
+    private func armSourceDrainWatchdog() {
+        guard let timeout = sourceDrainTimeout else { return }
+        stateQueue.sync {
+            guard !hasFinished, sourceDrainWatchdog == nil,
+                  [.running, .paused, .finishing].contains(_state) else { return }
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                self?.failChain(with: MediaCoreError.sourceDrainTimedOut, whileDrainingSource: true)
+            }
+            sourceDrainWatchdog = timeoutWork
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+        }
+    }
+
+    private func failChain(with error: Error, cancelChain: Bool = true, whileDrainingSource: Bool = false) {
         let errorDescription = Self.errorDescription(for: error)
         let allowedStates: [State] = [.running, .paused, .idle, .finishing]
-        guard transitionIfNeeded(from: allowedStates, to: .failed) else { return }
+        guard transitionIfNeeded(from: allowedStates, to: .failed, beforeSinkFinish: whileDrainingSource) else { return }
         stateQueue.sync {
             _lastErrorDescription = errorDescription
         }
         rejectFurtherSourceCallbacks()
-        if controlsSourceLifecycle {
-            source.cancel()
-        }
-        if cancelChain {
-            chain.cancel()
+        if whileDrainingSource {
+            // 超时结果不等待外部处理器的取消回调。先关闭帧入口，再异步撤销媒体资源。
+            let owner = UnsafeSendableBox(value: self)
+            DispatchQueue.global(qos: .userInitiated).async {
+                owner.value.chain.node.cancelDuringSourceDrain()
+                if owner.value.controlsSourceLifecycle { owner.value.source.cancel() }
+            }
+        } else {
+            if controlsSourceLifecycle { source.cancel() }
+            if cancelChain { chain.cancel() }
         }
         completeTerminal(.failure(error))
         DispatchQueue.main.async {
@@ -432,6 +458,8 @@ public final class MediaPipeline: @unchecked Sendable {
         let shouldFinish = stateQueue.sync { () -> Bool in
             guard [.idle, .running, .paused, .finishing].contains(_state), !hasFinished else { return false }
             hasFinished = true
+            sourceDrainWatchdog?.cancel()
+            sourceDrainWatchdog = nil
             return true
         }
         guard shouldFinish else { return }
@@ -453,6 +481,8 @@ public final class MediaPipeline: @unchecked Sendable {
         let completions = stateQueue.sync { () -> [(Result<Void, Error>) -> Void] in
             guard terminalResult == nil else { return [] }
             terminalResult = result
+            sourceDrainWatchdog?.cancel()
+            sourceDrainWatchdog = nil
             let completions = stopCompletions
             stopCompletions.removeAll()
             return completions
@@ -520,22 +550,21 @@ public final class MediaPipeline: @unchecked Sendable {
     }
 
     @discardableResult
-    private func transitionIfNeeded(from allowedStates: [State]?, to newState: State) -> Bool {
-        let didChange = stateQueue.sync { () -> Bool in
+    private func transitionIfNeeded(from allowedStates: [State]?, to newState: State, beforeSinkFinish: Bool = false) -> Bool {
+        stateQueue.sync {
+            if beforeSinkFinish, hasFinished { return false }
             if let allowedStates, !allowedStates.contains(_state) {
                 return false
             }
             guard _state != newState else { return false }
             _state = newState
+            let selfBox = UnsafeSendableBox(value: self)
+            let newStateBox = UnsafeSendableBox(value: newState)
+            DispatchQueue.main.async {
+                selfBox.value.stateHandler?(newStateBox.value)
+            }
             return true
         }
-        guard didChange else { return false }
-        let selfBox = UnsafeSendableBox(value: self)
-        let newStateBox = UnsafeSendableBox(value: newState)
-        DispatchQueue.main.async {
-            selfBox.value.stateHandler?(newStateBox.value)
-        }
-        return true
     }
 
     private static func errorDescription(for error: Error) -> String {

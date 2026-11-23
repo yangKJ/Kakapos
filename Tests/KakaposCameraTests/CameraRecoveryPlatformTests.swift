@@ -78,6 +78,16 @@ final class CameraRecoveryPlatformTests: XCTestCase {
         XCTAssertEqual(source.state, .running)
     }
 
+    func testCameraEngineRecordingUsesItsConfiguredIngressBudget() throws {
+        let directory = try CameraRecoveryAcceptance.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let engine = try CameraEngine(configuration: .init(captureMode: .videoWithoutAudio,
+            maximumInFlightFrameCount: 2))
+        let controller = try engine.makeRecordingController(outputURL: directory.appendingPathComponent("budget.mp4"))
+        XCTAssertEqual(controller.pipeline.maximumInFlightVideoFrames, 2)
+        controller.cancel()
+    }
+
     func testARResumeUsesHostRunOperation() throws { try CameraRecoveryAcceptance.arResume() }
     func testEmptyAndDynamicObserverRoutes() async throws { try await CameraRecoveryAcceptance.observerRoutes() }
     func testLegacyPhotoWaitsForFinalResultAndKeepsAcceptedDelivery() async throws { try await CameraRecoveryAcceptance.legacyPhotoTerminal() }

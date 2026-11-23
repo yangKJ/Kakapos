@@ -279,7 +279,8 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
         }
     }
 
-    func cancelProcessing() -> [MediaSink] {
+    @discardableResult
+    func cancelProcessing(beforeAcknowledgingFrames: (([MediaSink]) -> Void)? = nil) -> [MediaSink] {
         let pending = configurationLock.withKakaposLock { () -> [Work] in
             cancelled = true
             let pending = Array(works.values)
@@ -293,6 +294,7 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
             return pending
         }
         let sinks = pending.flatMap { $0.consumers.compactMap { ($0 as? MediaSinkNode)?.sink } }
+        beforeAcknowledgingFrames?(sinks)
         pending.forEach { $0.finish(.failure(MediaCoreError.processingCancelled)) }
         return sinks
     }
@@ -469,6 +471,7 @@ public final class MediaSourceNodeAdapter: NSObject, MediaSourceDelegate, MediaF
     /// 供同模块内需要原子登记在途帧的编排器使用。
     /// 返回 `true` 表示该帧已被生命周期 owner 接受并计入在途工作。
     var sourceFrameAcceptanceHandler: (() -> Bool)?
+    var sourceFinishRequestedHandler: (() -> Void)?
 
     private let outputNode = MediaOutputNode()
     private let deliveryLock = NSLock()
@@ -577,6 +580,7 @@ public final class MediaSourceNodeAdapter: NSObject, MediaSourceDelegate, MediaF
 
     public func mediaSourceDidFinish(_ source: MediaSource) {
         guard shouldAcceptSourceCallbacks?() ?? true else { return }
+        sourceFinishRequestedHandler?()
         let shouldFinish = deliveryLock.withKakaposLock { () -> Bool in
             sourceDidFinishDelivery = true
             guard inFlightDeliveryCount == 0, inFlightAudioCount == 0, pendingLatestFrame == nil, didDeliverFinish == false else {
@@ -711,7 +715,14 @@ public final class MediaConsumerChainNode: MediaOutputNode, MediaFrameConsumerNo
     }
 
     public func cancel() {
-        let pendingSinks = processorNode.cancelProcessing()
+        cancelSinks(processorNode.cancelProcessing())
+    }
+
+    func cancelDuringSourceDrain() {
+        processorNode.cancelProcessing(beforeAcknowledgingFrames: cancelSinks)
+    }
+
+    private func cancelSinks(_ pendingSinks: [MediaSink]) {
         var cancelled: Set<ObjectIdentifier> = []
         for sink in pendingSinks + sinks {
             if cancelled.insert(ObjectIdentifier(sink)).inserted { sink.cancel() }

@@ -33,7 +33,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             case .noRecordedMedia: return "Recording finished without any media frames."
             case .outputMissing: return "Recording finished without an output media file."
             case .unsupportedVideoPayload: return "Pixel buffers must be provided for recording video frames."
-            case .videoDrainTimedOut: return "Timed out waiting to write the last video sample."
+            case .videoDrainTimedOut: return "Timed out draining accepted recording samples."
             case .finishWritingTimedOut: return "Timed out finalizing the recording file."
             case .outputURLInUse: return "Another recording owns this output path."
             }
@@ -298,7 +298,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     }
     private var pendingVideo: PendingVideo?
     private var videoFormatDescription: CMVideoFormatDescription?
-    private var finishingWriter = false
+    private enum FinishPhase: Sendable { case draining, writingFile }
+    private var finishPhase: FinishPhase?
     private var finishWatchdog: DispatchSourceTimer?
     private var startTime: CMTime?
     private var lastPresentationTime: CMTime?
@@ -317,7 +318,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     private var audioPrerollTrimmed = 0
     public var startupAudioPrerollTrimmedCount: Int { onQueueSync { audioPrerollTrimmed } }
     private var finishCompletions: [(Result<RecordedClip, Error>) -> Void] = []
-    private var terminalError: Error?
+    private var terminalResult: Result<RecordedClip, Error>?
     private let queue = DispatchQueue(label: "com.condy.kakapos.recorder-sink")
     private let queueKey = DispatchSpecificKey<UInt8>()
     private let lifecycleLock = NSLock()
@@ -373,48 +374,42 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     }
 
     public func finishRecording(completion: @escaping (Result<RecordedClip, Error>) -> Void) {
-        rejectFurtherFrames()
-        queue.async {
-            do { try self.flushPendingFrames(force: true) }
-            catch { self.fail(error) }
-            switch self.state {
-            case .cancelled:
-                completion(.failure(VideoX.Error.exportCancelled))
-                return
-            case .finished where self.recordedClip != nil:
-                let recordedClip = self.recordedClip!
-                completion(.success(recordedClip))
-                return
-            case .failed:
-                completion(.failure(self.terminalError ?? RecorderError.noRecordedMedia))
-                return
-            case .finishing:
-                self.finishCompletions.append(completion)
-                return
-            case .recording, .paused:
-                break
-            default:
-                let error = RecorderError.noRecordedMedia
-                self.fail(error)
-                completion(.failure(error))
-                return
-            }
-            self.finishCompletions.append(completion)
-            self.setState(.finishing)
-            self.finishWhenVideoReady()
+        lifecycleLock.lock()
+        if let terminalResult {
+            lifecycleLock.unlock()
+            DispatchQueue.global(qos: .userInitiated).async { completion(terminalResult) }
+            return
         }
+        finishCompletions.append(completion)
+        if finishPhase == nil {
+            acceptsFrames = false
+            armFinishWatchdogLocked(phase: .draining, timeout: configuration.videoDrainTimeout, fallback: 5, error: .videoDrainTimedOut)
+            // 与已受理帧共用入队锁，确保正常收尾先处理这些帧。
+            queue.async { self.beginFinishOnQueue() }
+        }
+        lifecycleLock.unlock()
+    }
+
+    private func beginFinishOnQueue() {
+        guard state != .cancelled, state != .failed else { return }
+        do { try flushPendingFrames(force: true) }
+        catch { fail(error); return }
+        guard state == .recording || state == .paused else {
+            fail(RecorderError.noRecordedMedia)
+            return
+        }
+        setState(.finishing)
+        finishWhenVideoReady()
     }
 
     private func finishWhenVideoReady() {
         guard state == .finishing else { return }
         guard pendingVideo != nil, let input = videoInput else { beginWriterFinish(); return }
-        armFinishWatchdog(timeout: configuration.videoDrainTimeout, fallback: 5, error: .videoDrainTimedOut)
         #if DEBUG
         if _holdVideoDrainForTesting { return }
         #endif
         input.requestMediaDataWhenReady(on: queue) { [weak self, weak input] in
-            guard let self, let input, self.state == .finishing, !self.finishingWriter,
-                  input.isReadyForMoreMediaData else { return }
+            guard let self, let input, self.isDrainingVideo, input.isReadyForMoreMediaData else { return }
             do {
                 try self.writePendingVideo(until: self.session.mediaEnd)
                 self.beginWriterFinish()
@@ -422,25 +417,38 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         }
     }
 
-    private func armFinishWatchdog(timeout: TimeInterval, fallback: TimeInterval, error: RecorderError) {
+    private var isDrainingVideo: Bool {
+        lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        return _state == .finishing && finishPhase == .draining
+    }
+
+    private func armFinishWatchdogLocked(
+        phase: FinishPhase,
+        timeout: TimeInterval,
+        fallback: TimeInterval,
+        error: RecorderError
+    ) {
         finishWatchdog?.cancel()
-        let watchdog = DispatchSource.makeTimerSource(queue: queue)
+        finishPhase = phase
+        // 原生调用或轨道读取占住 writer 队列时，计时和失败交付仍能推进。
+        let watchdog = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         let duration = timeout.isFinite && timeout > 0 ? timeout : fallback
-        let wasFinishingWriter = finishingWriter
         watchdog.schedule(deadline: .now() + duration)
         watchdog.setEventHandler { [self] in
-            guard state == .finishing, finishingWriter == wasFinishingWriter else { return }
-            if isCancellationRequested() { completeCancellation() }
-            else { fail(writer.error ?? error) }
+            completeRecording(.failure(error), as: .failed, during: phase)
         }
         finishWatchdog = watchdog
         watchdog.resume()
     }
 
     private func beginWriterFinish() {
-        guard state == .finishing, !finishingWriter else { return }
-        finishingWriter = true
-        armFinishWatchdog(timeout: configuration.finishWritingTimeout, fallback: 30, error: .finishWritingTimedOut)
+        lifecycleLock.lock()
+        guard _state == .finishing, finishPhase == .draining else {
+            lifecycleLock.unlock()
+            return
+        }
+        armFinishWatchdogLocked(phase: .writingFile, timeout: configuration.finishWritingTimeout, fallback: 30, error: .finishWritingTimedOut)
+        lifecycleLock.unlock()
         if let end = session.mediaEnd, let start = startTime, end > start { writer.endSession(atSourceTime: end) }
         videoInput?.markAsFinished(); audioInput?.markAsFinished()
         let finished: @Sendable () -> Void = { [weak self] in
@@ -471,22 +479,13 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             let audio = asset.tracks(withMediaType: .audio).first?.timeRange
             updateCadence { $0.calibrateTrackEnds(video: video, audio: audio, origin: origin) }
         }
-        // 同目录原子发布；旧成片一直保留到新文件封装成功。
-        guard rename(stagingURL.path, outputURL.path) == 0 else {
-            fail(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
-            return
-        }
-        finishWatchdog?.cancel(); finishWatchdog = nil
         session.finalizeCurrentClipIfNeeded()
         let clip = session.makeRecordedClip(outputURL: outputURL, fallbackStartedAt: startTime,
             fallbackEndedAt: session.mediaEnd, recordingCadence: recordingCadence)
-        storeRecordedClip(clip)
-        setState(.finished)
-        resolveFinishCompletions(with: .success(clip))
+        completeRecording(.success(clip), as: .finished)
     }
 
     private func discardStagedRecording() {
-        finishWatchdog?.cancel(); finishWatchdog = nil
         alignmentTimer?.cancel(); alignmentTimer = nil
         pendingFrames.removeAll(); pendingVideo = nil
         // cancelWriting 可能阻塞。帧入口已关闭，原生清理只持有本次独立的暂存文件。
@@ -621,7 +620,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         // `consume(_:)` 已在入队前预留了帧槽；停止录制只应拒绝后续帧，
         // 不能丢弃已经被接收、但尚未在串行队列执行的帧。
         guard !isCancellationRequested() else { return }
-        if state == .failed { throw terminalError ?? RecorderError.noRecordedMedia }
+        if let failureError { throw failureError }
         guard state != .paused else { return }
         guard state != .cancelled && state != .finished && state != .failed else { return }
         guard frameTime(frame).isNumeric else { throw NSError(domain: "Kakapos.Recorder", code: -2101, userInfo: [NSLocalizedDescriptionKey: "录制帧时间戳必须为有限时间。"]) }
@@ -829,14 +828,55 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         if DispatchQueue.getSpecific(key: queueKey) != nil { return body() }
         return queue.sync(execute: body)
     }
-    var failureError: Error? { onQueueSync { terminalError } }
+    var failureError: Error? {
+        lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        guard _state == .failed, case .failure(let error)? = terminalResult else { return nil }
+        return error
+    }
+
     private func fail(_ error: Error) {
-        guard state != .finished, state != .failed, state != .cancelled else { return }
-        terminalError = error; rejectFurtherFrames()
-        setState(.failed)
-        discardStagedRecording()
-        runtimeErrorHandler?(error)
-        resolveFinishCompletions(with: .failure(error))
+        completeRecording(.failure(error), as: .failed)
+    }
+
+    private func completeRecording(
+        _ result: Result<RecordedClip, Error>,
+        as newState: State,
+        during phase: FinishPhase? = nil
+    ) {
+        lifecycleLock.lock()
+        guard terminalResult == nil, phase == nil || finishPhase == phase else {
+            lifecycleLock.unlock()
+            return
+        }
+
+        let outcome: Result<RecordedClip, Error>
+        let state: State
+        if cancellationRequested {
+            outcome = .failure(VideoX.Error.exportCancelled)
+            state = .cancelled
+        } else if case .success = result, rename(stagingURL.path, outputURL.path) != 0 {
+            // 与超时和取消共用锁，只有赢得终态的完成回调才能替换目标文件。
+            outcome = .failure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+            state = .failed
+        } else {
+            outcome = result
+            state = newState
+        }
+        _state = state
+        _recordedClip = try? outcome.get()
+        acceptsFrames = false
+        terminalResult = outcome
+        finishWatchdog?.cancel(); finishWatchdog = nil
+        finishPhase = nil
+        let completions = finishCompletions
+        finishCompletions.removeAll()
+        outputReservation.release()
+        DispatchQueue.main.async { self.stateChangedHandler?(state) }
+        lifecycleLock.unlock()
+
+        if state != .finished { queue.async { self.discardStagedRecording() } }
+        completions.forEach { $0(outcome) }
+        if state == .failed, case .failure(let error) = outcome { runtimeErrorHandler?(error) }
     }
 
     private func updateLastPresentationTime(_ time: CMTime) {
@@ -852,32 +892,19 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
 
     private func setState(_ newState: State) {
         lifecycleLock.lock()
-        guard _state != newState else {
+        guard terminalResult == nil, _state != newState else {
             lifecycleLock.unlock()
             return
         }
         _state = newState
-        if newState == .finished || newState == .cancelled || newState == .failed {
-            outputReservation.release()
-        }
-        lifecycleLock.unlock()
         DispatchQueue.main.async {
             self.stateChangedHandler?(newState)
         }
-    }
-
-    private func resolveFinishCompletions(with result: Result<RecordedClip, Error>) {
-        let completions = finishCompletions
-        finishCompletions.removeAll()
-        completions.forEach { $0(result) }
+        lifecycleLock.unlock()
     }
 
     private func completeCancellation() {
-        guard state != .finished, state != .cancelled, state != .failed else { return }
-        setState(.cancelled)
-        discardStagedRecording()
-        storeRecordedClip(nil)
-        resolveFinishCompletions(with: .failure(VideoX.Error.exportCancelled))
+        completeRecording(.failure(VideoX.Error.exportCancelled), as: .cancelled)
     }
 
     private func requestCancellation() {
@@ -942,9 +969,4 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         lifecycleLock.unlock()
     }
 
-    private func storeRecordedClip(_ clip: RecordedClip?) {
-        lifecycleLock.lock()
-        _recordedClip = clip
-        lifecycleLock.unlock()
-    }
 }

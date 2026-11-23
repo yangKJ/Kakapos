@@ -140,6 +140,8 @@ public final class RecordingPipeline {
     public let source: MediaSource
     public let recorderSink: RecorderSink
     public let pipeline: MediaPipeline
+    /// 视频在录制链中的有效在途上限，独立于音频预算。
+    public let maximumInFlightVideoFrames: Int
 
     public var processors: [FrameProcessor] {
         get { pipeline.processors }
@@ -321,10 +323,13 @@ public final class RecordingPipeline {
         recorderConfiguration: RecorderSink.Configuration = .init(),
         controlsSourceLifecycle: Bool = true,
         sharingPreview previewSink: PreviewSink? = nil,
-        frameProcessingTimeout: TimeInterval? = nil
+        frameProcessingTimeout: TimeInterval? = nil,
+        sourceDrainTimeout: TimeInterval = 5,
+        maximumInFlightVideoFrames: Int? = nil
     ) throws {
         self.source = source
         var effectiveConfiguration = recorderConfiguration
+        var videoCapacity = max(1, maximumInFlightVideoFrames ?? 6)
         #if canImport(UIKit) && !os(watchOS)
         if let camera = source as? CameraSource, camera.configuration.video.colorPolicy.isHDR,
            recorderConfiguration.colorPolicy == .sourceCompatible {
@@ -337,19 +342,22 @@ public final class RecordingPipeline {
         if let camera = source as? CameraSource {
             recorderSink.maximumDuration = camera.configuration.video.maximumCaptureDuration
             recorderSink.trimsCaptureStartupAudio = true
+            videoCapacity = min(videoCapacity, max(1, camera.configuration.maximumInFlightFrameCount))
         }
         #endif
+        self.maximumInFlightVideoFrames = videoCapacity
         let previewBranch = previewSink.map(RecordingPreviewBranch.init(preview:))
         self.previewBranch = previewBranch
         self.pipeline = MediaPipeline(
             source: source,
             processors: processors,
             sinks: [recorderSink] + (previewBranch.map { [$0 as MediaSink] } ?? []),
-            deliveryPolicy: .boundedDropNewest(maximumInFlightFrames: 6),
+            deliveryPolicy: .boundedDropNewest(maximumInFlightFrames: videoCapacity),
             controlsSourceLifecycle: controlsSourceLifecycle,
             maximumInFlightAudioFrameCount: 12,
             processesAudioFrames: false,
-            frameProcessingTimeout: frameProcessingTimeout
+            frameProcessingTimeout: frameProcessingTimeout,
+            sourceDrainTimeout: sourceDrainTimeout.isFinite && sourceDrainTimeout > 0 ? sourceDrainTimeout : 5
         )
         let mediaPipeline = pipeline
         recorderSink.runtimeErrorHandler = { [weak mediaPipeline] error in mediaPipeline?.fail(with: error) }

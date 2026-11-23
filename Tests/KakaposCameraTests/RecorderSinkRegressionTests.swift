@@ -319,6 +319,71 @@ final class RecorderSinkRegressionTests: XCTestCase {
         replacement.cancel()
     }
 
+    func testWriterDeadlinesResolveStopWhileWriterQueueIsBlocked() throws {
+        for sealingFile in [false, true] {
+            let output = makeOutputURL()
+            let previous = Data([4, 5, 6])
+            try previous.write(to: output)
+            defer { try? FileManager.default.removeItem(at: output) }
+            let sink = try RecorderSink(outputURL: output, configuration: .init(
+                videoDrainTimeout: sealingFile ? 5 : 0.15, finishWritingTimeout: 0.15))
+            var states: [RecorderSink.State] = []
+            let terminalState = expectation(description: "发布失败终态")
+            sink.stateChangedHandler = { state in
+                states.append(state)
+                if state == .failed { terminalState.fulfill() }
+            }
+            let blocked = expectation(description: "writer 队列已阻塞")
+            let guardRelease = DispatchSemaphore(value: 0)
+            defer { guardRelease.signal() }
+            let blockWriter = {
+                blocked.fulfill()
+                _ = guardRelease.wait(timeout: .now() + 5)
+            }
+            if sealingFile { sink._willFinishWritingForTesting = blockWriter }
+            else { sink.durationChangedHandler = { _ in blockWriter() } }
+            let accepted = expectation(description: "已受理帧")
+            sink.consume(PixelBufferFrame(pixelBuffer: try makePixelBuffer(), metadata: .init(presentationTime: .zero))) { _ in
+                accepted.fulfill()
+            }
+            if sealingFile { wait(for: [accepted], timeout: 2) }
+            else { wait(for: [blocked], timeout: 2) }
+
+            let stopped = expectation(description: "独立超时线程交付停止结果")
+            stopped.expectedFulfillmentCount = 2
+            for _ in 0..<2 {
+                sink.finishRecording { result in
+                    switch result {
+                    case .failure(RecorderSink.RecorderError.finishWritingTimedOut): XCTAssertTrue(sealingFile)
+                    case .failure(RecorderSink.RecorderError.videoDrainTimedOut): XCTAssertFalse(sealingFile)
+                    default: XCTFail("停止结果不符：\(result)")
+                    }
+                    stopped.fulfill()
+                }
+            }
+            if sealingFile { wait(for: [blocked], timeout: 2) }
+            wait(for: [stopped, terminalState], timeout: 2)
+            XCTAssertEqual(states, sealingFile ? [.preparing, .recording, .finishing, .failed] : [.preparing, .recording, .failed])
+            let replayed = expectation(description: "阻塞期间复用已交付的终态")
+            sink.finishRecording { result in
+                switch result {
+                case .failure(RecorderSink.RecorderError.finishWritingTimedOut): XCTAssertTrue(sealingFile)
+                case .failure(RecorderSink.RecorderError.videoDrainTimedOut): XCTAssertFalse(sealingFile)
+                default: XCTFail("重复停止结果不符：\(result)")
+                }
+                replayed.fulfill()
+            }
+            wait(for: [replayed], timeout: 2)
+            XCTAssertEqual(sink.state, .failed)
+            XCTAssertEqual(try Data(contentsOf: output), previous)
+            XCTAssertNil(sink.recordedClip)
+            let replacement = try RecorderSink(outputURL: output)
+            guardRelease.signal()
+            if !sealingFile { wait(for: [accepted], timeout: 2) }
+            replacement.cancel()
+        }
+    }
+
     func testRecordingTimeoutsResolveBothCallersAndPreservePreviousFile() throws {
         for missingFinalizationCallback in [false, true] {
             let output = makeOutputURL()

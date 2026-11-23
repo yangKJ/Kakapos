@@ -15,6 +15,7 @@ public enum MediaCoreError: LocalizedError {
     case processingCancelled
     case audioDeliveryOverflow
     case frameProcessingTimedOut
+    case sourceDrainTimedOut
 
     public var errorDescription: String? {
         switch self {
@@ -22,6 +23,8 @@ public enum MediaCoreError: LocalizedError {
             return "A pixel buffer is required for this media operation."
         case .frameProcessingTimedOut:
             return "帧处理超过允许的完成期限。"
+        case .sourceDrainTimedOut:
+            return "停录时等待已接纳帧超过完成期限。"
         case .audioDeliveryOverflow:
             return "Audio delivery capacity was exceeded."
         case .processingCancelled:

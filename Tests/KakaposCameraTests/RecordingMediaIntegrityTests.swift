@@ -196,6 +196,128 @@ final class RecordingMediaIntegrityTests: XCTestCase {
             XCTAssertNil(weakSink)
         }
     }
+    func testStopDeadlineRejectsLateFramesEvenWhenProcessorCancellationBlocks() throws {
+        let source = ManualCameraSource()
+        let output = url()
+        let previous = Data([1, 2, 3])
+        try previous.write(to: output)
+        let entered = expectation(description: "处理器已受理")
+        let cancelling = expectation(description: "进入处理器的阻塞取消")
+        let releaseCancellation = DispatchSemaphore(value: 0)
+        defer { releaseCancellation.signal() }
+        let processor = DeferredRecordingProcessor(onFrame: { entered.fulfill() }, onCancel: {
+            cancelling.fulfill()
+            _ = releaseCancellation.wait(timeout: .now() + 5)
+        })
+        let pipeline = try RecordingPipeline(source: source, outputURL: output,
+            processors: [processor], sourceDrainTimeout: 0.15)
+        pipeline.start()
+        source.delegate?.mediaSource(source, didOutput: try video(0))
+        wait(for: [entered], timeout: 2)
+
+        let stopped = expectation(description: "两个停止请求返回同一个超时")
+        stopped.expectedFulfillmentCount = 2
+        for _ in 0..<2 {
+            pipeline.stop { result in
+                if case .failure(MediaCoreError.sourceDrainTimedOut) = result {} else { XCTFail("\(result)") }
+                stopped.fulfill()
+            }
+        }
+        wait(for: [stopped, cancelling], timeout: 2)
+        XCTAssertEqual(pipeline.state, .failed)
+        let deadline = Date().addingTimeInterval(2)
+        while pipeline.recorderSink.state != .cancelled, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+        }
+        XCTAssertEqual(pipeline.recorderSink.state, .cancelled)
+
+        let replacement = try RecorderSink(outputURL: output)
+        processor.completeAll()
+        XCTAssertEqual(try Data(contentsOf: output), previous)
+        replacement.cancel()
+    }
+
+    func testSourceTerminationStartsDrainDeadlineBeforeProcessorCompletes() throws {
+        let source = ManualCameraSource()
+        let entered = expectation(description: "处理器已受理")
+        let processor = DeferredRecordingProcessor(onFrame: { entered.fulfill() })
+        let pipeline = try RecordingPipeline(source: source, outputURL: url(),
+            processors: [processor], sourceDrainTimeout: 0.15)
+        let failed = expectation(description: "源端停止触发排空超时")
+        pipeline.pipeline.errorHandler = { error in
+            if case MediaCoreError.sourceDrainTimedOut = error {} else { XCTFail(error.localizedDescription) }
+            failed.fulfill()
+        }
+        pipeline.start()
+        source.delegate?.mediaSource(source, didOutput: try video(0))
+        wait(for: [entered], timeout: 2)
+        source.stop()
+        wait(for: [failed], timeout: 2)
+        XCTAssertEqual(pipeline.state, .failed)
+        processor.completeAll()
+    }
+
+    func testSmallVideoAdmissionBudgetKeepsAudioIndependentAndPublishesAcceptedFrames() throws {
+        let source = ManualCameraSource()
+        let output = url()
+        let entered = expectation(description: "只接纳预算内的两帧")
+        entered.expectedFulfillmentCount = 2
+        let processor = DeferredRecordingProcessor(onFrame: { entered.fulfill() })
+        let pipeline = try RecordingPipeline(source: source, outputURL: output, processors: [processor],
+            recorderConfiguration: .init(includesAudio: true), maximumInFlightVideoFrames: 2)
+        XCTAssertEqual(pipeline.maximumInFlightVideoFrames, 2)
+        pipeline.start()
+        for index in 0..<8 {
+            source.delegate?.mediaSource(source, didOutput: try video(Double(index) / 30))
+        }
+        source.delegate?.mediaSource(source, didOutput: try audio(0.01))
+        wait(for: [entered], timeout: 2)
+        XCTAssertEqual(pipeline.pipeline.droppedSourceFrameCount, 6)
+        processor.completeAll()
+
+        let stopped = expectation(description: "输出包含已接纳的视频和音频")
+        pipeline.stop { result in
+            if case .failure(let error) = result { XCTFail(error.localizedDescription) }
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 5)
+        XCTAssertEqual(try count(output), 2)
+        XCTAssertEqual(pipeline.recorderSink.recordedClip?.recordingCadence?.audioSampleBufferCount, 1)
+    }
+
+    func testVideoBudgetBoundsRetained4KP010SourceFrames() throws {
+        for capacity in [6, 2] {
+            let source = ManualCameraSource()
+            let entered = expectation(description: "接纳 \(capacity) 个 4K 源帧")
+            entered.expectedFulfillmentCount = capacity
+            let processor = DeferredRecordingProcessor(onFrame: { entered.fulfill() })
+            let pipeline = try RecordingPipeline(source: source, outputURL: url(),
+                processors: [processor], maximumInFlightVideoFrames: capacity)
+            pipeline.start()
+            defer { pipeline.cancel(); processor.completeAll() }
+
+            var frames: [WeakRecordingSourceFrame] = []
+            for index in 0..<8 {
+                try autoreleasepool {
+                    var buffer: CVPixelBuffer?
+                    let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
+                    let status = CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, attributes, &buffer)
+                    XCTAssertEqual(status, kCVReturnSuccess)
+                    let frame = OwnedRecordingSourceFrame(try XCTUnwrap(buffer), at: time(Double(index) / 30))
+                    frames.append(WeakRecordingSourceFrame(value: frame))
+                    source.delegate?.mediaSource(source, didOutput: frame)
+                }
+            }
+            wait(for: [entered], timeout: 2)
+            let retainedCount = frames.filter { $0.value != nil }.count
+            let retainedBytes = frames.compactMap { $0.value.map { CVPixelBufferGetDataSize($0.buffer) } }.reduce(0, +)
+            XCTAssertEqual(retainedCount, capacity)
+            XCTAssertEqual(pipeline.pipeline.droppedSourceFrameCount, 8 - capacity)
+            XCTAssertGreaterThan(retainedBytes, 0)
+            print("4K P010 在途预算 \(capacity)，持有源帧 \(retainedCount)，缓冲字节 \(retainedBytes)")
+        }
+    }
+
     func testAsynchronousSinkFailureUsesPipelineFailureTerminalOnlyOnce() throws {
         enum Failure: Error { case injected }
         let source = ManualCameraSource(); let pipeline = try RecordingPipeline(source: source, outputURL: url())
@@ -204,6 +326,55 @@ final class RecordingMediaIntegrityTests: XCTestCase {
         pipeline.start(); pipeline.recorderSink.runtimeErrorHandler?(Failure.injected); pipeline.recorderSink.runtimeErrorHandler?(Failure.injected)
         wait(for: [failed], timeout: 5)
         XCTAssertEqual(pipeline.state, .failed); XCTAssertEqual(source.cancels, 1)
+    }
+}
+
+private final class OwnedRecordingSourceFrame: MediaFrame {
+    let buffer: CVPixelBuffer
+    var metadata: FrameMetadata
+
+    init(_ buffer: CVPixelBuffer, at time: CMTime) {
+        self.buffer = buffer
+        self.metadata = FrameMetadata(presentationTime: time)
+    }
+}
+
+private struct WeakRecordingSourceFrame {
+    weak var value: OwnedRecordingSourceFrame?
+}
+
+private final class DeferredRecordingProcessor: CancellableFrameProcessor {
+    private let lock = NSLock()
+    private let onFrame: () -> Void
+    private let onCancel: () -> Void
+    private var pending: [(MediaFrame, (Result<MediaFrame, Error>) -> Void)] = []
+
+    init(onFrame: @escaping () -> Void, onCancel: @escaping () -> Void = {}) {
+        self.onFrame = onFrame
+        self.onCancel = onCancel
+    }
+
+    func process(_ frame: MediaFrame, completion: @escaping (Result<MediaFrame, Error>) -> Void) {
+        _ = processCancellable(frame, completion: completion)
+    }
+
+    func processCancellable(
+        _ frame: MediaFrame,
+        completion: @escaping (Result<MediaFrame, Error>) -> Void
+    ) -> FrameProcessingOperation {
+        lock.lock()
+        pending.append((frame, completion))
+        lock.unlock()
+        onFrame()
+        return FrameProcessingCancellation(onCancel)
+    }
+
+    func completeAll() {
+        lock.lock()
+        let accepted = pending
+        pending.removeAll()
+        lock.unlock()
+        accepted.forEach { $0.1(.success($0.0)) }
     }
 }
 

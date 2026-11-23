@@ -113,7 +113,8 @@ The board entry points above are the recommended path for new code.
 并用 `CameraEngine.performanceSnapshot` 对照实际像素格式、源丢帧、预览回调 P95 和录制节奏。
 预览回调计时始于收到样本，止于进入宿主回调。采集不连续计数表示事件数。
 
-录制的 `videoDrainTimeout` 与 `finishWritingTimeout` 缺省分别为 5 秒和 30 秒。
+停录依次排空已接纳的处理帧、写入剩余样本和封装文件，缺省时限分别为 5 秒、5 秒和 30 秒。
+`RecordingPipeline` 的 `maximumInFlightVideoFrames` 缺省为 6。相机录制取它与采集端 `maximumInFlightFrameCount` 的较小值。
 `RecordedClip.makeAssetSource()` 对 HDR 成片默认请求 10-bit 解码，时间线便捷入口继承成片的 HLG 或 PQ。
 直接交付可以通过 `makeDirectExportJob` 显式选择兼容的压缩样本复制，或使用 `.standardDelivery` 输出 BT.709。
 
