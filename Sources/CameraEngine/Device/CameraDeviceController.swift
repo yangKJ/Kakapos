@@ -11,6 +11,21 @@ import KakaposMediaCore
 import AVFoundation
 import CoreGraphics
 
+enum CameraWhiteBalanceReading {
+    static func read<Value>(
+        gains: SIMD3<Float>,
+        maximumGain: Float,
+        convert: () -> Value
+    ) -> Value? {
+        // 设备暂时返回的越界读数会让 AVFoundation 抛出 Objective-C 异常。
+        guard maximumGain.isFinite, maximumGain >= 1,
+              (1...maximumGain).contains(gains.x),
+              (1...maximumGain).contains(gains.y),
+              (1...maximumGain).contains(gains.z) else { return nil }
+        return convert()
+    }
+}
+
 #if canImport(UIKit) && !os(watchOS)
 public enum CameraDeviceControlError: Error, LocalizedError, Equatable {
     case deviceUnavailable
@@ -167,7 +182,7 @@ public final class CameraDeviceController {
     func hardwareObservation(at point: CameraHardwareObservation.Point) -> CameraHardwareObservation? {
         guard let device = deviceProvider() else { return nil }
         let gains = device.deviceWhiteBalanceGains
-        let white = device.temperatureAndTintValues(for: gains)
+        let white = Self.readWhiteBalance(on: device, gains: gains)
         let primary: String?
         if #available(iOS 15.0, *) {
             primary = device.activePrimaryConstituent?.uniqueID
@@ -177,8 +192,10 @@ public final class CameraDeviceController {
         return CameraHardwareObservation(point: point, hostTimeSeconds: ProcessInfo.processInfo.systemUptime,
             iso: Double(device.iso), minimumISO: Double(device.activeFormat.minISO),
             exposureSeconds: device.exposureDuration.seconds, exposureBiasEV: Double(device.exposureTargetBias),
-            fNumber: Double(device.lensAperture), temperatureKelvin: Double(white.temperature), tint: Double(white.tint),
-            whiteBalanceGains: [Double(gains.redGain), Double(gains.greenGain), Double(gains.blueGain)],
+            fNumber: Double(device.lensAperture),
+            temperatureKelvin: white.map { Double($0.temperature) } ?? 0,
+            tint: white.map { Double($0.tint) } ?? 0,
+            whiteBalanceGains: white.map { _ in [Double(gains.redGain), Double(gains.greenGain), Double(gains.blueGain)] } ?? [],
             whiteBalanceIsManual: device.whiteBalanceMode == .locked, torchActive: device.isTorchActive,
             deviceModelIdentifier: Self.hardwareModelIdentifier,
             cameraIdentifier: device.deviceType.rawValue + ":" + String(device.position.rawValue),
@@ -461,7 +478,18 @@ public final class CameraDeviceController {
 
     public var whiteBalanceTemperatureAndTint: (temperature: Float, tint: Float)? {
         guard let device = deviceProvider() else { return nil }
-        let values = device.temperatureAndTintValues(for: device.deviceWhiteBalanceGains)
+        return Self.readWhiteBalance(on: device, gains: device.deviceWhiteBalanceGains)
+    }
+
+    private static func readWhiteBalance(
+        on device: AVCaptureDevice,
+        gains: AVCaptureDevice.WhiteBalanceGains
+    ) -> (temperature: Float, tint: Float)? {
+        guard let values = CameraWhiteBalanceReading.read(
+            gains: SIMD3(gains.redGain, gains.greenGain, gains.blueGain),
+            maximumGain: device.maxWhiteBalanceGain,
+            convert: { device.temperatureAndTintValues(for: gains) }
+        ), values.temperature.isFinite, values.temperature > 0, values.tint.isFinite else { return nil }
         return (values.temperature, values.tint)
     }
 

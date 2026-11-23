@@ -17,6 +17,7 @@ public struct CameraHardwareObservation: Codable, Equatable, Sendable {
     public let exposureSeconds: Double
     public let exposureBiasEV: Double
     public let fNumber: Double
+    /// 旧标量字段保留序列化形状。无法测量时，色温和色调均为 0。
     public let temperatureKelvin: Double
     public let tint: Double
     public let whiteBalanceGains: [Double]
@@ -27,6 +28,12 @@ public struct CameraHardwareObservation: Codable, Equatable, Sendable {
     /// 虚拟多摄当前主实体镜头；不参与设备控制或标定机型键。
     public let primaryCameraIdentifier: String?
     public let zoomFactor: Double?
+
+    /// 摄像头在切换或准备期间仍可交付曝光观测，白平衡读数可能缺失。
+    public var whiteBalanceTemperatureAndTint: (temperature: Double, tint: Double)? {
+        guard temperatureKelvin.isFinite, temperatureKelvin > 0, tint.isFinite else { return nil }
+        return (temperatureKelvin, tint)
+    }
 
     public init(
         point: Point,
