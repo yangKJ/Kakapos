@@ -140,7 +140,6 @@ public final class RecordingPipeline {
     public let source: MediaSource
     public let recorderSink: RecorderSink
     public let pipeline: MediaPipeline
-    var maximumDurationFinishedHandler: (() -> Void)?
     /// 视频在录制链中的有效在途上限，独立于音频预算。
     public let maximumInFlightVideoFrames: Int
 
@@ -365,17 +364,19 @@ public final class RecordingPipeline {
         mediaPipeline.setRecordingAbortReservation { [weak recorderSink] in
             recorderSink?.reservePipelineAbort() ?? true
         }
-        recorderSink.runtimeErrorHandler = { [weak mediaPipeline] error in mediaPipeline?.fail(with: error) }
+        recorderSink.recordingDidFail = { [weak mediaPipeline] error in mediaPipeline?.fail(with: error) }
+        recorderSink.recordingDidCancel = { [weak mediaPipeline] in mediaPipeline?.cancel() }
         recorderSink.recordingDidCommit = { [weak mediaPipeline] in
             mediaPipeline?.finishDiscardingPendingSourceFrames()
         }
-        recorderSink.maximumDurationReachedHandler = { [weak self, weak recorderSink] in
-            guard let self else { recorderSink?.finishRecording { _ in }; return }
-            self.pipeline.finishDiscardingPendingSourceFrames()
-            if let handler = self.maximumDurationFinishedHandler {
-                self.pipeline.stop { _ in handler() }
-            }
+        recorderSink.maximumDurationReachedHandler = { [weak mediaPipeline, weak recorderSink] in
+            if let mediaPipeline { mediaPipeline.finishDiscardingPendingSourceFrames() }
+            else { recorderSink?.finishRecording { _ in } }
         }
+    }
+
+    func setCaptureTerminalHandler(_ handler: @escaping () -> Void) {
+        pipeline.setRecordingTerminalHandler(handler)
     }
 
     public func start() {

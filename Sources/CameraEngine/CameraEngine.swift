@@ -313,7 +313,7 @@ public final class CameraEngine {
     }
 
     /// 同一处理结果供录制和只读预览使用；不同配方继续使用独立控制器。
-    /// 自动到达录制时限后，独立预览继续运行；只有共享预览时结束本次采集。
+    /// 共享录制结束后，独立预览继续运行；只有共享预览时结束本次采集。
     @discardableResult
     public func startSharedRecording(
         outputURL: URL,
@@ -327,7 +327,7 @@ public final class CameraEngine {
                 processors: processors, recorderConfiguration: source.recorderConfiguration, controlsSourceLifecycle: false,
                 sharingPreview: previewSink, frameProcessingTimeout: frameProcessingTimeout)
             let controller = CameraRecordingController(existingPipeline: pipeline)
-            pipeline.maximumDurationFinishedHandler = { [weak self, weak controller] in
+            pipeline.setCaptureTerminalHandler { [weak self, weak controller] in
                 if let controller { self?.stopCaptureAfterRecording(controller, preservePreview: true) }
             }
             previewController?.previewPipeline?.cancel()

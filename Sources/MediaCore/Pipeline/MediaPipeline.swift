@@ -245,6 +245,7 @@ public final class MediaPipeline: @unchecked Sendable {
     private var sourceDrainWatchdog: DispatchWorkItem?
     private var terminalResult: Result<Void, Error>?
     private var stopCompletions: [(Result<Void, Error>) -> Void] = []
+    private var recordingTerminalHandler: DispatchWorkItem?
     private var acceptsSourceCallbacks = false
     private var pendingSourceFrameDeliveries = 0
     private var sourceDidFinish = false
@@ -395,6 +396,15 @@ public final class MediaPipeline: @unchecked Sendable {
         stateQueue.sync { reserveAbort = reserve }
     }
 
+    /// 将录制的采集收尾交给宿主，与公开停录回调分开交付。
+    @_spi(KakaposRecording) public func setRecordingTerminalHandler(_ handler: @escaping () -> Void) {
+        let work = DispatchWorkItem(block: handler)
+        stateQueue.sync {
+            if terminalResult == nil { recordingTerminalHandler = work }
+            else { DispatchQueue.main.async(execute: work) }
+        }
+    }
+
     private func armSourceDrainWatchdog() {
         guard let timeout = sourceDrainTimeout else { return }
         stateQueue.sync {
@@ -505,6 +515,10 @@ public final class MediaPipeline: @unchecked Sendable {
             guard terminalResult == nil, allowedStates.contains(_state), isEligible() else { return nil }
             if reservingAbort, reserveAbort?() == false { return nil }
             terminalResult = result
+            if let recordingTerminalHandler {
+                self.recordingTerminalHandler = nil
+                DispatchQueue.main.async(execute: recordingTerminalHandler)
+            }
             transitionLocked(to: state)
             sourceDrainWatchdog?.cancel()
             sourceDrainWatchdog = nil

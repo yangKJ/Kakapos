@@ -209,7 +209,12 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     public var durationChangedHandler: ((CMTime) -> Void)?
     public var stateChangedHandler: ((State) -> Void)?
     public var droppedFrameHandler: ((FrameMetadata) -> Void)?
-    public var runtimeErrorHandler: ((Error) -> Void)?
+    private var runtimeErrorObserver: ((Error) -> Void)?
+    /// 在后台独立通知观察者，停录结果不会等待此回调。
+    public var runtimeErrorHandler: ((Error) -> Void)? {
+        get { lifecycleLock.lock(); defer { lifecycleLock.unlock() }; return runtimeErrorObserver }
+        set { lifecycleLock.lock(); runtimeErrorObserver = newValue; lifecycleLock.unlock() }
+    }
     #if DEBUG
     var _willFinishWritingForTesting: (() -> Void)?
     var _holdVideoDrainForTesting = false
@@ -331,6 +336,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     public var maximumDuration: CMTime?
     var maximumDurationReachedHandler: (() -> Void)?
     var recordingDidCommit: (() -> Void)?
+    var recordingDidFail: ((Error) -> Void)?
+    var recordingDidCancel: (() -> Void)?
     private var hasReachedMaximumDuration = false
 
     public init(outputURL: URL, fileType: AVFileType = .mp4, configuration: Configuration = .init()) throws {
@@ -358,7 +365,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             droppedFrameHandler?(frame.metadata)
             if isAudioMediaFrame(frame) && canAcceptFrames() {
                 let error = MediaCoreError.audioDeliveryOverflow
-                runtimeErrorHandler?(error)
+                notifyRuntimeFailure(error)
                 completion(.failure(error))
             } else { completion(.success(())) }
             return
@@ -848,6 +855,13 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         completeRecording(.failure(error), as: .failed)
     }
 
+    func notifyRuntimeFailure(_ error: Error) {
+        recordingDidFail?(error)
+        if let observer = runtimeErrorHandler {
+            DispatchQueue.global(qos: .userInitiated).async { observer(error) }
+        }
+    }
+
     private func completeRecording(
         _ result: Result<RecordedClip, Error>,
         as newState: State,
@@ -886,7 +900,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
 
         if state == .finished { recordingDidCommit?() }
         else { queue.async { self.discardStagedRecording() } }
-        if state == .failed, case .failure(let error) = outcome { runtimeErrorHandler?(error) }
+        if state == .cancelled { recordingDidCancel?() }
+        if state == .failed, case .failure(let error) = outcome { notifyRuntimeFailure(error) }
         // 每个观察者各自交付，第三方回调不能卡住写入队列或其他停录请求。
         completions.forEach { completion in
             DispatchQueue.global(qos: .userInitiated).async { completion(outcome) }

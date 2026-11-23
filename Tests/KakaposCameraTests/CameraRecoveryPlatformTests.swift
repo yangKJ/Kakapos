@@ -572,5 +572,44 @@ extension CameraRecoveryPlatformTests {
             }
         }
     }
+
+    @MainActor
+    func testSharedFailureAndCancellationRespectIndependentPreviewOwnership() async throws {
+        enum Failure: Error { case processor }
+        for cancelsWriter in [false, true] {
+            for independentPreview in [false, true] {
+                let directory = try CameraRecoveryAcceptance.directory()
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let engine = try CameraEngine(configuration: .init(captureMode: .videoWithoutAudio,
+                    automaticallyRequestsAuthorization: false, video: .init(dimensions: CGSize(width: 64, height: 64))))
+                engine.source._detachNativeNotificationsForTesting()
+                engine.source.setNativePreviewEnabled(false)
+                engine.source._setStateForTesting(.running)
+                defer { engine.cancel() }
+                let shared = PreviewSink(frameHandler: { _ in })
+                let processor = ClosureFrameProcessor { _, complete in complete(.failure(Failure.processor)) }
+                let controller = try engine.startSharedRecording(outputURL: directory.appendingPathComponent("shared.mp4"),
+                    processors: [processor], previewSink: shared)
+                let independentTime = RecoveryValue<CMTime?>(nil)
+                let preview: CameraPreviewController? = independentPreview ? engine.makePreviewController(frameHandler: { frame in
+                    independentTime.update { $0 = frame.metadata.presentationTime }
+                }) : nil
+                preview?.start()
+                if cancelsWriter { controller.recorderSink.cancel() }
+                else { engine.source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(), mediaType: .video) }
+                try await CameraRecoveryAcceptance.wait("录制与共享预览进入终态") {
+                    controller.pipeline.state == (cancelsWriter ? .cancelled : .failed) && shared.snapshot.state == .cancelled
+                }
+                if let preview {
+                    XCTAssertEqual(engine.source.state, .running)
+                    XCTAssertEqual(preview.state, .running)
+                    engine.source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(1), mediaType: .video)
+                    try await CameraRecoveryAcceptance.wait("独立预览仍收到新帧") { independentTime.value?.seconds == 1 }
+                } else {
+                    try await CameraRecoveryAcceptance.wait("只有共享预览时停止采集") { engine.source.state == .stopped }
+                }
+            }
+        }
+    }
 }
 #endif

@@ -325,9 +325,51 @@ final class RecordingMediaIntegrityTests: XCTestCase {
         let cleanedUp = expectation(description: "源端后台清理完成")
         source.onCancel = { cleanedUp.fulfill() }
         pipeline.pipeline.errorHandler = { error in XCTAssertTrue(error is Failure); failed.fulfill() }
-        pipeline.start(); pipeline.recorderSink.runtimeErrorHandler?(Failure.injected); pipeline.recorderSink.runtimeErrorHandler?(Failure.injected)
+        pipeline.start()
+        pipeline.recorderSink.notifyRuntimeFailure(Failure.injected)
+        pipeline.recorderSink.notifyRuntimeFailure(Failure.injected)
         wait(for: [failed, cleanedUp], timeout: 5)
         XCTAssertEqual(pipeline.state, .failed); XCTAssertEqual(source.cancels, 1)
+    }
+
+    func testBlockingRuntimeErrorObserverDoesNotDelayAnyStopResult() throws {
+        let source = ManualCameraSource()
+        let output = url()
+        let previous = Data([4, 2])
+        try previous.write(to: output)
+        let recording = try RecordingPipeline(source: source, outputURL: output,
+            recorderConfiguration: .init(includesAudio: false, videoDrainTimeout: 0.12),
+            sourceDrainTimeout: 0.08)
+        let observerEntered = expectation(description: "公开错误观察者阻塞")
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        recording.recorderSink.runtimeErrorHandler = { error in
+            if case RecorderSink.RecorderError.noRecordedMedia = error {} else { XCTFail("\(error)") }
+            observerEntered.fulfill()
+            _ = unblock.wait(timeout: .now() + 5)
+        }
+
+        let initial = expectation(description: "已登记的两次停录都收到写入失败")
+        initial.expectedFulfillmentCount = 2
+        recording.start()
+        for _ in 0..<2 {
+            recording.stop { result in
+                XCTAssertTrue(Thread.isMainThread)
+                if case .failure(RecorderSink.RecorderError.noRecordedMedia) = result {} else { XCTFail("\(result)") }
+                initial.fulfill()
+            }
+        }
+        wait(for: [initial, observerEntered], timeout: 2)
+        XCTAssertEqual(recording.recorderSink.state, .failed)
+        XCTAssertEqual(recording.state, .failed)
+
+        let replayed = expectation(description: "低层重读同一终态")
+        recording.recorderSink.finishRecording { result in
+            if case .failure(RecorderSink.RecorderError.noRecordedMedia) = result {} else { XCTFail("\(result)") }
+            replayed.fulfill()
+        }
+        wait(for: [replayed], timeout: 2)
+        XCTAssertEqual(try Data(contentsOf: output), previous)
     }
 
     func testBoundedStopPublishesTheFirstFailureOrCancellationBeforeProcessorCleanupReturns() throws {
