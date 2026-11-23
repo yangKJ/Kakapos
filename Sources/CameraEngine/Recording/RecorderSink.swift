@@ -330,6 +330,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     private var inFlightAudioFrameCount = 0
     public var maximumDuration: CMTime?
     var maximumDurationReachedHandler: (() -> Void)?
+    var recordingDidCommit: (() -> Void)?
     private var hasReachedMaximumDuration = false
 
     public init(outputURL: URL, fileType: AVFileType = .mp4, configuration: Configuration = .init()) throws {
@@ -506,8 +507,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     }
 
     public func cancel() {
-        requestCancellation()
-        rejectFurtherFrames()
+        guard reservePipelineAbort() else { return }
         queue.async {
             self.completeCancellation()
         }
@@ -884,9 +884,13 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         DispatchQueue.main.async { self.stateChangedHandler?(state) }
         lifecycleLock.unlock()
 
-        if state != .finished { queue.async { self.discardStagedRecording() } }
-        completions.forEach { $0(outcome) }
+        if state == .finished { recordingDidCommit?() }
+        else { queue.async { self.discardStagedRecording() } }
         if state == .failed, case .failure(let error) = outcome { runtimeErrorHandler?(error) }
+        // 每个观察者各自交付，第三方回调不能卡住写入队列或其他停录请求。
+        completions.forEach { completion in
+            DispatchQueue.global(qos: .userInitiated).async { completion(outcome) }
+        }
     }
 
     private func updateLastPresentationTime(_ time: CMTime) {
@@ -917,10 +921,15 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         completeRecording(.failure(VideoX.Error.exportCancelled), as: .cancelled)
     }
 
-    private func requestCancellation() {
-        lifecycleLock.lock()
-        cancellationRequested = true
-        lifecycleLock.unlock()
+    /// 与文件原子替换共享同一把锁。发布前阻止替换，发布后保留成功结果。
+    func reservePipelineAbort() -> Bool {
+        lifecycleLock.lock(); defer { lifecycleLock.unlock() }
+        guard _state != .finished else { return false }
+        if terminalResult == nil {
+            cancellationRequested = true
+            acceptsFrames = false
+        }
+        return true
     }
 
     private func isCancellationRequested() -> Bool {

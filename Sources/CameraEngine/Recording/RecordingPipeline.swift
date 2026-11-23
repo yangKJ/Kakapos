@@ -360,7 +360,13 @@ public final class RecordingPipeline {
             sourceDrainTimeout: sourceDrainTimeout.isFinite && sourceDrainTimeout > 0 ? sourceDrainTimeout : 5
         )
         let mediaPipeline = pipeline
+        mediaPipeline.setRecordingAbortReservation { [weak recorderSink] in
+            recorderSink?.reservePipelineAbort() ?? true
+        }
         recorderSink.runtimeErrorHandler = { [weak mediaPipeline] error in mediaPipeline?.fail(with: error) }
+        recorderSink.recordingDidCommit = { [weak mediaPipeline] in
+            mediaPipeline?.finishDiscardingPendingSourceFrames()
+        }
         recorderSink.maximumDurationReachedHandler = { [weak mediaPipeline, weak recorderSink] in
             if let mediaPipeline { mediaPipeline.finishDiscardingPendingSourceFrames() }
             else { recorderSink?.finishRecording { _ in } }

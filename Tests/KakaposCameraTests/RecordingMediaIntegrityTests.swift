@@ -711,3 +711,172 @@ extension RecordingMediaIntegrityTests {
     }
 }
 #endif
+
+#if os(macOS)
+extension RecordingMediaIntegrityTests {
+    func testOwnedSourceStopCannotBlockMainThreadTerminalDelivery() throws {
+        let source = ManualCameraSource()
+        let entered = expectation(description: "源已收到停录")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        source.onStop = { entered.fulfill(); _ = release.wait(timeout: .now() + 3) }
+        let recording = try RecordingPipeline(source: source, outputURL: url(), sourceDrainTimeout: 0.1)
+        recording.start()
+        let stopped = expectation(description: "源仍阻塞时主线程已收到超时")
+        recording.stop { result in
+            XCTAssertTrue(Thread.isMainThread)
+            if case .failure(MediaCoreError.sourceDrainTimedOut) = result {} else { XCTFail("\(result)") }
+            stopped.fulfill()
+        }
+        wait(for: [entered, stopped], timeout: 2)
+        XCTAssertEqual(recording.state, .failed)
+    }
+
+    func testAuxiliarySinkFailureCannotReplaceAnAlreadyPublishedClip() throws {
+        let source = ManualCameraSource()
+        let output = url()
+        let recording = try RecordingPipeline(source: source, outputURL: output,
+            recorderConfiguration: .init(includesAudio: false))
+        let auxiliary = DeferredRecorderTestSink()
+        recording.pipeline.sinks.append(auxiliary)
+        recording.start()
+        let first = expectation(description: "首帧已交付")
+        try XCTUnwrap(source.delegate).mediaSource(source, didOutput: try video(0)) { _ in first.fulfill() }
+        wait(for: [first], timeout: 3)
+        let stopped = expectation(description: "辅助输出失败后仍交付已提交的成片")
+        recording.stop { result in
+            if case .failure = result { XCTFail("辅助输出不能覆盖已发布录像的结果") }
+            stopped.fulfill()
+        }
+        let writer = expectation(description: "录像文件先完成发布")
+        recording.recorderSink.finishRecording { result in
+            XCTAssertEqual(try? result.get().outputURL, output)
+            writer.fulfill()
+        }
+        wait(for: [writer], timeout: 4)
+        auxiliary.fail()
+        wait(for: [stopped], timeout: 2)
+        XCTAssertEqual(recording.state, .finished)
+        XCTAssertEqual(try count(output), 1)
+    }
+
+    func testAcceptedFailedFramePreventsPublicationWithoutFormattingItsError() throws {
+        let source = ManualCameraSource()
+        let output = url()
+        let original = Data([4, 2])
+        try original.write(to: output)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let error = UnformattedRecorderTestError(release: release)
+        let processor = ClosureFrameProcessor { frame, complete in
+            if frame.metadata.presentationTime == .zero { complete(.success(frame)) }
+            else { complete(.failure(error)) }
+        }
+        let recording = try RecordingPipeline(source: source, outputURL: output, processors: [processor],
+            recorderConfiguration: .init(includesAudio: false), sourceDrainTimeout: 0.5)
+        recording.start()
+        let delegate = try XCTUnwrap(source.delegate)
+        let first = expectation(description: "首帧已进入录制器")
+        delegate.mediaSource(source, didOutput: try video(0)) { result in
+            if case .failure(let error) = result { XCTFail("\(error)") }
+            first.fulfill()
+        }
+        wait(for: [first], timeout: 4)
+        delegate.mediaSource(source, didOutput: try video(0.033))
+        let stopped = expectation(description: "停录返回失败帧的原始错误")
+        recording.stop { result in
+            if case .failure(is UnformattedRecorderTestError) = result {} else { XCTFail("丢失了已接纳帧的原始错误") }
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 2)
+        XCTAssertEqual(recording.state, .failed)
+        XCTAssertNil(recording.recorderSink.recordedClip)
+        XCTAssertEqual(try Data(contentsOf: output), original)
+    }
+
+    #if DEBUG
+    func testRecordingCancellationAndFilePublicationUseTheSameDecision() throws {
+        for cancelBeforePublication in [true, false] {
+            let source = ManualCameraSource()
+            let output = url()
+            let original = Data([4, 2])
+            try original.write(to: output)
+            let recording = try RecordingPipeline(source: source, outputURL: output,
+                recorderConfiguration: .init(includesAudio: false))
+            let controller = CameraRecordingController(existingPipeline: recording)
+            controller.start()
+            let first = expectation(description: "首帧已进入写入器")
+            try XCTUnwrap(source.delegate).mediaSource(source, didOutput: try video(0)) { result in
+                if case .failure(let error) = result { XCTFail("\(error)") }
+                first.fulfill()
+            }
+            wait(for: [first], timeout: 4)
+
+            let finishing = expectation(description: "写入器等待提交许可")
+            let releaseWriter = DispatchSemaphore(value: 0)
+            recording.recorderSink._willFinishWritingForTesting = {
+                finishing.fulfill(); _ = releaseWriter.wait(timeout: .now() + 4)
+            }
+            let observerEntered = expectation(description: "首个低层观察者收到结果后阻塞")
+            let releaseObserver = DispatchSemaphore(value: 0)
+            defer { releaseWriter.signal(); releaseObserver.signal() }
+            controller.recorderSink.finishRecording { result in
+                XCTAssertEqual((try? result.get().outputURL) != nil, !cancelBeforePublication)
+                observerEntered.fulfill()
+                _ = releaseObserver.wait(timeout: .now() + 4)
+            }
+            wait(for: [finishing], timeout: 3)
+            let stopped = expectation(description: "控制器不等待第三方观察者")
+            controller.stopRecording { result in
+                if cancelBeforePublication {
+                    if case .failure(MediaCoreError.processingCancelled) = result {} else { XCTFail("\(result)") }
+                } else {
+                    XCTAssertEqual(try? result.get().outputURL, output)
+                }
+                stopped.fulfill()
+            }
+            if cancelBeforePublication { controller.cancel() }
+            releaseWriter.signal()
+            wait(for: [observerEntered], timeout: 4)
+            if !cancelBeforePublication { controller.cancel() }
+            wait(for: [stopped], timeout: 2)
+            XCTAssertEqual(recording.state, cancelBeforePublication ? .cancelled : .finished)
+            if cancelBeforePublication { XCTAssertEqual(try Data(contentsOf: output), original) }
+            else { XCTAssertEqual(try count(output), 1) }
+        }
+    }
+    #endif
+}
+
+private struct UnformattedRecorderTestError: CustomNSError {
+    static let errorDomain = "UnformattedRecorderTestError"
+    let release: DispatchSemaphore
+    var errorCode: Int {
+        _ = release.wait(timeout: .now() + 3)
+        return 41
+    }
+}
+
+private final class DeferredRecorderTestSink: MediaSink {
+    private let lock = NSLock()
+    private var complete: ((Result<Void, Error>) -> Void)?
+    private var hasFailed = false
+    private enum Failure: Error { case auxiliary }
+
+    func consume(_ frame: MediaFrame, completion: @escaping (Result<Void, Error>) -> Void) { completion(.success(())) }
+    func finish(completion: @escaping (Result<Void, Error>) -> Void) {
+        lock.lock()
+        if !hasFailed { complete = completion; lock.unlock(); return }
+        lock.unlock()
+        completion(.failure(Failure.auxiliary))
+    }
+    func fail() {
+        lock.lock()
+        hasFailed = true
+        let completion = complete
+        complete = nil
+        lock.unlock()
+        completion?(.failure(Failure.auxiliary))
+    }
+}
+#endif

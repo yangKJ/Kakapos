@@ -166,7 +166,7 @@ public final class MediaPipeline: @unchecked Sendable {
 
     public var snapshot: Snapshot {
         let runtimeState = stateQueue.sync {
-            (state: _state, metadata: _lastFrameMetadata, error: _lastErrorDescription)
+            (state: _state, metadata: _lastFrameMetadata, error: terminalFailureLocked)
         }
         return Snapshot(
             sourceTypeName: String(describing: type(of: source)),
@@ -175,7 +175,7 @@ public final class MediaPipeline: @unchecked Sendable {
             state: runtimeState.state,
             sourceSnapshot: (source as? MediaSourceSnapshotProviding)?.sourceSnapshot,
             lastFrameMetadata: runtimeState.metadata,
-            lastErrorDescription: runtimeState.error
+            lastErrorDescription: runtimeState.error.map(Self.errorDescription(for:))
         )
     }
 
@@ -212,7 +212,7 @@ public final class MediaPipeline: @unchecked Sendable {
     }
 
     public var lastErrorDescription: String? {
-        stateQueue.sync { _lastErrorDescription }
+        stateQueue.sync { terminalFailureLocked }.map(Self.errorDescription(for:))
     }
 
     public var droppedSourceFrameCount: Int {
@@ -247,12 +247,16 @@ public final class MediaPipeline: @unchecked Sendable {
     private var stopCompletions: [(Result<Void, Error>) -> Void] = []
     private var acceptsSourceCallbacks = false
     private var pendingSourceFrameDeliveries = 0
-    private var sourceFrameCompletionsInProgress = 0
     private var sourceDidFinish = false
     private var _state: State = .idle
     private var _lastFrameMetadata: FrameMetadata?
-    private var _lastErrorDescription: String?
     private var _droppedSourceFrameCount = 0
+    private var reserveAbort: (() -> Bool)?
+
+    private var terminalFailureLocked: Error? {
+        guard _state == .failed, case .failure(let error)? = terminalResult else { return nil }
+        return error
+    }
 
     public init(
         source: MediaSource,
@@ -341,6 +345,14 @@ public final class MediaPipeline: @unchecked Sendable {
         guard transitionIfNeeded(from: [.idle, .running, .paused], to: .finishing) else { return }
         rejectFurtherSourceCallbacks()
         armSourceDrainWatchdog()
+        if controlsSourceLifecycle, sourceDrainTimeout != nil {
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard ![.failed, .cancelled].contains(self.state) else { return }
+                self.source.stop()
+                self.markSourceFinished()
+            }
+            return
+        }
         if controlsSourceLifecycle { source.stop() }
         markSourceFinished()
     }
@@ -362,7 +374,7 @@ public final class MediaPipeline: @unchecked Sendable {
 
     public func cancel() {
         guard completeTerminal(.failure(MediaCoreError.processingCancelled), as: .cancelled,
-                               from: [.idle, .running, .paused, .finishing]) else { return }
+                               from: [.idle, .running, .paused, .finishing], reservingAbort: true) else { return }
         cancelResources(cancelChain: true)
     }
 
@@ -378,6 +390,11 @@ public final class MediaPipeline: @unchecked Sendable {
         finishChainIfPossible(discardingPendingSourceFrames: true)
     }
 
+    /// 与负责发布录制文件的 sink 仲裁终止。实现只更新写入器的提交许可，不执行外部回调。
+    @_spi(KakaposRecording) public func setRecordingAbortReservation(_ reserve: @escaping () -> Bool) {
+        stateQueue.sync { reserveAbort = reserve }
+    }
+
     private func armSourceDrainWatchdog() {
         guard let timeout = sourceDrainTimeout else { return }
         stateQueue.sync {
@@ -391,16 +408,19 @@ public final class MediaPipeline: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     private func failChain(with error: Error, cancelChain: Bool = true,
-                           whileDrainingSource: Bool = false, fromSourceFrame: Bool = false) {
+                           whileDrainingSource: Bool = false, fromSourceFrame: Bool = false) -> Bool {
         guard completeTerminal(.failure(error), as: .failed, from: [.running, .paused, .idle, .finishing],
+                               reservingAbort: true,
                                isEligible: {
                                    (!whileDrainingSource || !hasFinished) && (!fromSourceFrame || !discardedSourceFrames)
-                               }) else { return }
+                               }) else { return false }
         cancelResources(cancelChain: cancelChain)
         DispatchQueue.main.async {
             self.errorHandler?(error)
         }
+        return true
     }
 
     private func cancelResources(cancelChain: Bool) {
@@ -424,24 +444,14 @@ public final class MediaPipeline: @unchecked Sendable {
     }
 
     private func completeSourceFrameDelivery(_ result: Result<Void, Error>) {
+        // 失败帧在结果仲裁前仍占用名额，普通停录不能抢先宣布已排空。
+        if case .failure(let error) = result { failChain(with: error, fromSourceFrame: true) }
         let shouldFinish = stateQueue.sync { () -> Bool in
-            sourceFrameCompletionsInProgress += 1
             if pendingSourceFrameDeliveries > 0 {
                 pendingSourceFrameDeliveries -= 1
             }
             return sourceDidFinish && pendingSourceFrameDeliveries == 0
         }
-        defer {
-            stateQueue.sync {
-                sourceFrameCompletionsInProgress = max(0, sourceFrameCompletionsInProgress - 1)
-            }
-        }
-
-        if case .failure(let error) = result {
-            failChain(with: error, fromSourceFrame: true)
-            return
-        }
-
         if shouldFinish {
             finishChainIfPossible()
         }
@@ -480,21 +490,21 @@ public final class MediaPipeline: @unchecked Sendable {
             case .success:
                 self.completeTerminal(.success(()), as: .finished, from: [.finishing])
             case .failure(let error):
-                self.failChain(with: error, cancelChain: false)
+                // 辅助 sink 失败时，已经原子发布的成片仍然是本次录制的结果。
+                if !self.failChain(with: error, cancelChain: false) {
+                    self.completeTerminal(.success(()), as: .finished, from: [.finishing])
+                }
             }
         }
     }
 
     @discardableResult
     private func completeTerminal(_ result: Result<Void, Error>, as state: State, from allowedStates: [State],
-                                  isEligible: () -> Bool = { true }) -> Bool {
-        let description: String?
-        if state == .failed, case .failure(let error) = result { description = Self.errorDescription(for: error) }
-        else { description = nil }
+                                  reservingAbort: Bool = false, isEligible: () -> Bool = { true }) -> Bool {
         let completions = stateQueue.sync { () -> [(Result<Void, Error>) -> Void]? in
             guard terminalResult == nil, allowedStates.contains(_state), isEligible() else { return nil }
+            if reservingAbort, reserveAbort?() == false { return nil }
             terminalResult = result
-            _lastErrorDescription = description
             transitionLocked(to: state)
             sourceDrainWatchdog?.cancel()
             sourceDrainWatchdog = nil
@@ -529,18 +539,14 @@ public final class MediaPipeline: @unchecked Sendable {
             hasFinished = false
             sourceDidFinish = false
             pendingSourceFrameDeliveries = 0
-            sourceFrameCompletionsInProgress = 0
             _lastFrameMetadata = nil
-            _lastErrorDescription = nil
             _droppedSourceFrameCount = 0
         }
     }
 
     private func canStart() -> Bool {
         stateQueue.sync {
-            _state == .idle
-                && pendingSourceFrameDeliveries == 0
-                && sourceFrameCompletionsInProgress == 0
+            _state == .idle && pendingSourceFrameDeliveries == 0
         }
     }
 
