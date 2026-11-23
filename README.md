@@ -106,6 +106,15 @@ The board entry points above are the recommended path for new code.
 
 - `CameraAdvancedOutput`: metadata, depth, portrait matte, AR frame, and multicam event fan-out.
 
+需要 ProRAW、Live Photo 或最大照片尺寸的宿主可以在建立会话前设置
+`CameraPhotoConfiguration` 的 `preparesAppleProRAW`、`preparesLivePhoto` 或 `preparesMaximumDimensions`。
+预备能力按设备和当前格式启用。与视频数据输出的 `bufferSizing` 独立。
+实时 SDR 可在确认处理链能力后使用 `CameraVideoConfiguration.preferringNativeSDR(acceptedBy:)`，
+并用 `CameraEngine.performanceSnapshot` 对照实际像素格式、源丢帧、预览回调 P95 和录制节奏。
+预览回调计时始于收到样本，止于进入宿主回调。采集不连续计数表示事件数。
+
+录制的 `videoDrainTimeout` 与 `finishWritingTimeout` 缺省分别为 5 秒和 30 秒。
+
 ### 🔧 How It Works
 
 Kakapos uses a `source -> processor chain -> sink` model:

@@ -24,6 +24,38 @@ public struct CameraFrameIngressSnapshot: Equatable, Sendable {
     }
 }
 
+/// 每次运行来自 AVFoundation 的丢弃通知数。流不连续通知可能代表多个丢失样本。
+public struct CameraCaptureOutputDrops: Equatable, Sendable {
+    enum Reason { case late, outOfBuffers, discontinuity, unknown }
+
+    public private(set) var late = 0
+    public private(set) var outOfBuffers = 0
+    public private(set) var discontinuity = 0
+    public private(set) var unknown = 0
+
+    public var total: Int { late + outOfBuffers + discontinuity + unknown }
+
+    mutating func record(_ reason: Reason) {
+        switch reason {
+        case .late: late += 1
+        case .outOfBuffers: outOfBuffers += 1
+        case .discontinuity: discontinuity += 1
+        case .unknown: unknown += 1
+        }
+    }
+}
+
+public struct CameraFrameDeliverySnapshot: Equatable, Sendable {
+    public let receivedVideoFrameCount: Int
+    public let videoBufferWidth: Int?
+    public let videoBufferHeight: Int?
+    public let videoBufferPixelFormat: UInt32?
+    public let captureVideoDrops: CameraCaptureOutputDrops
+    public let captureDepthDrops: CameraCaptureOutputDrops
+    public let processingIngress: CameraFrameIngressSnapshot
+    public let mainObserverIngress: CameraFrameIngressSnapshot
+}
+
 enum CameraFrameIngressMediaKind: Equatable {
     case video
     case audio

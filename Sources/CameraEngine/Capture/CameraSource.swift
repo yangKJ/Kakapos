@@ -375,6 +375,20 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     private let runLock = NSLock()
     private let frameDeliveryFence = NSRecursiveLock()
     private let observerIngressGate = CameraFrameIngressGate(maximumInFlightFrameCount: 6)
+    private var hasPublishedNativeRun = false
+    private var receivedVideoFrameCount = 0
+    private var videoBufferShape: (width: Int, height: Int, pixelFormat: OSType)?
+    private var captureVideoDrops = CameraCaptureOutputDrops()
+    private var captureDepthDrops = CameraCaptureOutputDrops()
+
+    public var frameDeliverySnapshot: CameraFrameDeliverySnapshot {
+        frameDeliveryFence.lock(); defer { frameDeliveryFence.unlock() }
+        return CameraFrameDeliverySnapshot(receivedVideoFrameCount: receivedVideoFrameCount,
+            videoBufferWidth: videoBufferShape?.width, videoBufferHeight: videoBufferShape?.height,
+            videoBufferPixelFormat: videoBufferShape?.pixelFormat,
+            captureVideoDrops: captureVideoDrops, captureDepthDrops: captureDepthDrops,
+            processingIngress: frameIngressGate.snapshot, mainObserverIngress: observerIngressGate.snapshot)
+    }
     private var runLifecycle = CameraRunLifecycle()
     private var lifecycle: CameraSessionLifecycle
     private var storedFrameIndex: Int64 = 0
@@ -638,6 +652,9 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             guard isActiveRunGeneration(runGeneration) else { return }
             applyCurrentConnections()
             setCaptureConnectionsEnabled(true)
+            if let multiCam = session as? AVCaptureMultiCamSession, multiCam.hardwareCost > 1 {
+                throw MultiCameraSource.StartError.hardwareBudgetExceeded
+            }
             let wasAlreadyRunning = session.isRunning
             guard startSessionIfRunIsActive(generation: runGeneration) else { return }
             if wasAlreadyRunning {
@@ -645,13 +662,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             }
         } catch {
             guard isActiveRunGeneration(runGeneration) else { return }
-            let failureGeneration = invalidateRunForFailure()
-            releaseRunAudioLease()
-            publish(.runtimeError(isRecoverable: false, description: error.localizedDescription))
-            DispatchQueue.main.async {
-                guard self.frameIngressGate.isCurrentGeneration(failureGeneration) else { return }
-                self.notifyDelegatesOfFailure(error)
-            }
+            finishRuntimeFailure(error)
         }
     }
 
@@ -831,19 +842,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         guard let terminalGeneration = beginTerminalIfNeeded() else { return }
         let terminalDelegates = CameraCallbackTransfer(mediaSourceDelegatesSnapshot())
         sessionQueue.async {
-            self.terminateNativePhotoRequests(.sessionUnavailable)
-            self.zoomController?.invalidate()
-            self.setCaptureConnectionsEnabled(false)
-            self.setLastVideoSampleBuffer(nil)
-            self.sessionOwner.stop(self.sessionBranchID) {
-                self.expectStopNotification(generation: terminalGeneration)
-            }
-            self.releaseRunAudioLease()
-            self.publish(.didStopRunning)
-            DispatchQueue.main.async {
-                self.notifyDelegatesOfFinish(terminalDelegates.value)
-                self.markTerminalCallbackDelivered()
-            }
+            self.finishTerminalRun(generation: terminalGeneration, delegates: terminalDelegates.value)
         }
     }
 
@@ -1018,7 +1017,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                         guard !(expectsRaw && request.includesLivePhoto) else { throw CameraPhotoCaptureError.incompatibleCombination }
                         if request.format == .appleProRAW {
                             if #available(iOS 14.3, *), self.photoOutput.isAppleProRAWSupported {
-                                self.photoOutput.isAppleProRAWEnabled = true
+                                if !self.photoOutput.isAppleProRAWEnabled { self.photoOutput.isAppleProRAWEnabled = true }
                             } else { throw CameraPhotoCaptureError.unsupportedFormat }
                         }
                         let codec: AVVideoCodecType = request.format == .heic ? .hevc : .jpeg
@@ -1050,8 +1049,12 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                                 if request.maximumDimensions { throw CameraPhotoCaptureError.unsupportedFormat }
                                 throw CameraPhotoCaptureError.sessionUnavailable
                             }
-                            if self.photoOutput.maxPhotoDimensions.width != maximum.width || self.photoOutput.maxPhotoDimensions.height != maximum.height { self.photoOutput.maxPhotoDimensions = maximum }
                             let requested = request.maximumDimensions ? maximum : standard
+                            let current = self.photoOutput.maxPhotoDimensions
+                            if !supported.contains(where: { $0.width == current.width && $0.height == current.height })
+                                || current.width < requested.width || current.height < requested.height {
+                                self.photoOutput.maxPhotoDimensions = requested
+                            }
                             settings.maxPhotoDimensions = requested
                             requestedPixelDimensions = CGSize(width: Int(requested.width), height: Int(requested.height))
                         }
@@ -1065,7 +1068,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                         if #available(iOS 13.0, *) { settings.photoQualityPrioritization = self.photoOutput.maxPhotoQualityPrioritization }
                         if request.includesLivePhoto {
                             guard self.photoOutput.isLivePhotoCaptureSupported else { throw CameraPhotoCaptureError.livePhotoUnavailable }
-                            self.photoOutput.isLivePhotoCaptureEnabled = true
+                            if !self.photoOutput.isLivePhotoCaptureEnabled { self.photoOutput.isLivePhotoCaptureEnabled = true }
                             guard !self.photoOutput.isLivePhotoCaptureSuspended else { throw CameraPhotoCaptureError.livePhotoUnavailable }
                             try FileManager.default.createDirectory(at: request.outputDirectory, withIntermediateDirectories: true)
                             settings.livePhotoMovieFileURL = request.resourceURL(task.resourceID, suffix: ".mov")
@@ -1282,6 +1285,10 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
     }
     var _nativePhotoRequestCountForTesting: Int { onSessionQueueSync { nativePhotoRequests.count } }
 
+    func _handleNativeSessionStopForTesting() {
+        onSessionQueueSync { handleNativeSessionStop(observedGeneration: currentActiveRunGeneration()) }
+    }
+
     func _terminateNativePhotoRequestsForTesting() {
         onSessionQueueSync { terminateNativePhotoRequests(.sessionUnavailable) }
     }
@@ -1427,7 +1434,13 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             finishRuntimeFailure(CameraVideoSpecificationError.unsupportedSpecification)
             return
         }
-        setFramesReady(true, minimumTime: streamClockTime())
+        // 冷启动建图前没有旧帧，首批样本可能早于 startRunning 返回时刻。
+        // 后续重启、恢复和重新配置仍保留时间边界。
+        let minimumTime = hasPublishedNativeRun ? streamClockTime() : nil
+        frameDeliveryFence.lock()
+        if !framesAreReady { setFramesReady(true, minimumTime: minimumTime) }
+        hasPublishedNativeRun = true
+        frameDeliveryFence.unlock()
         publish(.didStartRunning)
     }
     private func configureTransaction(_ body: () throws -> Void) throws {
@@ -1496,8 +1509,8 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             if let previous = self.videoInput { self.session.removeInput(previous); self.videoInput = nil }
             try self.configureVideoInput(position: position)
             try self.configureVideoColorPolicy()
-            try self.configureVideoPixelFormat()
             try self.reconnectVideoOutputsIfNeeded()
+            try self.configureVideoPixelFormat()
             try self.configureDepthOutputIfNeeded()
             try self.connectPreviewIfNeeded()
             self.applyCurrentConnections()
@@ -1565,7 +1578,8 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             throw CameraSourceError.unsupportedFeature("原生 HDR 采集需要 HLG 和 HEVC。")
         }
         guard let device = videoInput?.device else { throw CameraVideoSpecificationError.unsupportedSpecification }
-        let formats = device.formats
+        let formats = usesExplicitConnections ? device.formats.filter(\.isMultiCamSupported) : device.formats
+        guard !formats.isEmpty else { throw CameraVideoSpecificationError.unsupportedSpecification }
         let candidates = formats.map { format -> CameraVideoFormatCandidate in
             let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             var colors: [VideoExportColorPolicy] = [.sourceCompatible]
@@ -1576,10 +1590,13 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                 CameraFrameRateRange(minimumFramesPerSecond: $0.minFrameRate, maximumFramesPerSecond: $0.maxFrameRate)
             }, colorPolicies: colors)
         }
-        guard let index = try configuration.video.preferredFormatIndex(in: candidates, currentIndex: formats.firstIndex(of: device.activeFormat)) else { return }
+        let requested = try configuration.video.preferredFormatIndex(in: candidates, currentIndex: formats.firstIndex(of: device.activeFormat))
+        let fallback = usesExplicitConnections && !formats.contains(device.activeFormat) ? formats.first : nil
+        guard let selected = requested.map({ formats[$0] }) ?? fallback else { return }
+        if policy != .sourceCompatible { session.automaticallyConfiguresCaptureDeviceForWideColor = false }
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
-        device.activeFormat = formats[index]
+        device.activeFormat = selected
         switch policy {
         case .sourceCompatible: break
         case .standardBT709: device.activeColorSpace = .sRGB
@@ -1589,7 +1606,6 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             device.activeColorSpace = .HLG_BT2020
         case .hdrPQ: throw CameraVideoSpecificationError.unsupportedSpecification
         }
-        if policy != .sourceCompatible { session.automaticallyConfiguresCaptureDeviceForWideColor = false }
     }
 
     private func configureVideoPixelFormat() throws {
@@ -1601,12 +1617,25 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
 
     private func configureVideoOutput() throws {
         videoOutput.alwaysDiscardsLateVideoFrames = configuration.discardsLateVideoFrames
-        try configureVideoPixelFormat()
         videoOutput.setSampleBufferDelegate(self, queue: mediaOutputQueue)
         guard session.canAddOutput(videoOutput) else {
             throw CameraSourceError.cannotAddOutput(.video)
         }
         try add(videoOutput, type: .video)
+        // 像素格式列表依赖已连接设备的 activeFormat，接线之后才协商 P010 或双平面输入。
+        try configureVideoPixelFormat()
+        let sizing = configuration.video.bufferSizing
+        if sizing != .automatic {
+            guard sizing != .preview || configuration.video.formatSelectionPolicy != .requireRequested else {
+                throw CameraVideoSpecificationError.unsupportedSpecification
+            }
+            if #available(iOS 13, macCatalyst 14, tvOS 17, *) {
+                videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+                videoOutput.deliversPreviewSizedOutputBuffers = sizing == .preview
+            } else {
+                throw CameraSourceError.unsupportedFeature("video data output buffer sizing")
+            }
+        }
     }
 
     private func configureAudioOutputIfNeeded() throws {
@@ -1625,7 +1654,6 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         }
         try add(photoOutput, type: .video)
         photoOutput.isHighResolutionCaptureEnabled = configuration.photo.isHighResolutionEnabled
-        prepareMaximumPhotoDimensions()
         if #available(iOS 13.0, *) {
             photoOutput.maxPhotoQualityPrioritization = configuration.photo.photoQualityMode.avFoundationValue
         }
@@ -1695,7 +1723,15 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         return false
     }
 
-    private func prepareMaximumPhotoDimensions() {
+    private func preparePhotoOutputForActiveFormat() {
+        guard photoOutput.connection(with: .video) != nil else { return }
+        if #available(iOS 14.3, *), configuration.photo.preparesAppleProRAW,
+           photoOutput.isAppleProRAWSupported, !photoOutput.isAppleProRAWEnabled {
+            photoOutput.isAppleProRAWEnabled = true
+        }
+        if configuration.photo.preparesLivePhoto, photoOutput.isLivePhotoCaptureSupported, !photoOutput.isLivePhotoCaptureEnabled {
+            photoOutput.isLivePhotoCaptureEnabled = true
+        }
         guard configuration.photo.preparesMaximumDimensions else { return }
         if #available(iOS 16.0, *),
            let maximum = videoInput?.device.activeFormat.supportedMaxPhotoDimensions.max(by: {
@@ -1709,7 +1745,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
 
     private func applyInitialDeviceConfigurationIfNeeded() throws {
         guard let device = videoInput?.device else { return }
-        prepareMaximumPhotoDimensions()
+        preparePhotoOutputForActiveFormat()
         controlConfigurationRevision &+= 1
         setLastVideoSampleBuffer(nil)
         do {
@@ -1750,6 +1786,13 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             }
         }
     }
+
+    // 仅由共享会话的 MultiCam 协调方在同一执行域调用。
+    func candidateVideoDevice() -> AVCaptureDevice? {
+        findVideoDevice(position: currentPosition == .unspecified ? .back : currentPosition)
+    }
+
+    func rejectMultiCamStart(_ error: Error) { finishRuntimeFailure(error) }
 
     private func findVideoDevice(position: CameraPosition) -> AVCaptureDevice? {
         let requestedPosition = avDevicePosition(from: position)
@@ -1804,7 +1847,24 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         return true
     }
 
+    private func recordCaptureDrop(_ reason: CameraCaptureOutputDrops.Reason, at time: CMTime, depth: Bool = false) {
+        frameDeliveryFence.lock(); defer { frameDeliveryFence.unlock() }
+        guard acceptsStreamTime(time) else { return }
+        if depth { captureDepthDrops.record(reason) }
+        else { captureVideoDrops.record(reason) }
+    }
+
+    private static func captureDropReason(_ reason: AVCaptureOutput.DataDroppedReason) -> CameraCaptureOutputDrops.Reason {
+        switch reason {
+        case .lateData: return .late
+        case .outOfBuffers: return .outOfBuffers
+        case .discontinuity: return .discontinuity
+        default: return .unknown
+        }
+    }
+
     private func emit(sampleBuffer: CMSampleBuffer, mediaType: AVMediaType) {
+        let receivedHostTimeSeconds = ProcessInfo.processInfo.systemUptime
         frameDeliveryFence.lock()
         guard acceptsStreamTime(CMSampleBufferGetPresentationTimeStamp(sampleBuffer)) else { frameDeliveryFence.unlock(); return }
         frameIndex += 1
@@ -1813,6 +1873,10 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         lastPresentationTime = presentationTime
         lastMediaType = mediaType.rawValue
         if mediaType == .video {
+            receivedVideoFrameCount += 1
+            if let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                videoBufferShape = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), CVPixelBufferGetPixelFormatType(buffer))
+            }
             setLastVideoSampleBuffer(sampleBuffer)
         }
         let frame = SampleBufferFrame(
@@ -1823,7 +1887,7 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
                 sourceTime: presentationTime,
                 frameIndex: frameIndex,
                 captureObservation: mediaType == .video ? previewHardwareObservation() : nil,
-                receivedHostTimeSeconds: ProcessInfo.processInfo.systemUptime,
+                receivedHostTimeSeconds: receivedHostTimeSeconds,
                 cameraOpticsRevision: mediaType == .video ? previewOpticsRevision : nil,
                 userInfo: [
                     MetadataKey.mediaType: mediaType.rawValue,
@@ -2007,6 +2071,8 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
             invalidatePreviewOptics()
             framesAreReady = false; earliestFrameTime = nil
             setLastVideoSampleBuffer(nil)
+            receivedVideoFrameCount = 0; videoBufferShape = nil
+            captureVideoDrops = CameraCaptureOutputDrops(); captureDepthDrops = CameraCaptureOutputDrops()
             observerIngressGate.reset()
             return frameIngressGate.reset()
         }
@@ -2131,15 +2197,9 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         notificationObservers.append(
             center.addObserver(forName: .AVCaptureSessionDidStopRunning, object: session, queue: nil) { [weak self] _ in
                 guard let self else { return }
+                let observedGeneration = self.currentActiveRunGeneration()
                 self.onSessionQueue {
-                    guard !self.consumeExpectedStopNotification() else { return }
-                    guard self.beginTerminalIfNeeded() != nil else { return }
-                    let terminalDelegates = CameraCallbackTransfer(self.mediaSourceDelegatesSnapshot())
-                    self.publish(.didStopRunning)
-                    DispatchQueue.main.async {
-                        self.notifyDelegatesOfFinish(terminalDelegates.value)
-                        self.markTerminalCallbackDelivered()
-                    }
+                    self.handleNativeSessionStop(observedGeneration: observedGeneration)
                 }
             }
         )
@@ -2251,19 +2311,37 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         finishRuntimeFailure(error)
     }
 
+    private func handleNativeSessionStop(observedGeneration: UInt64?) {
+        guard !consumeExpectedStopNotification(), let observedGeneration,
+              isActiveRunGeneration(observedGeneration), let generation = beginTerminalIfNeeded() else { return }
+        finishTerminalRun(generation: generation, delegates: mediaSourceDelegatesSnapshot(), nativeAlreadyStopped: true)
+    }
+
     private func finishRuntimeFailure(_ error: Error) {
-        guard let terminalGeneration = beginTerminalIfNeeded() else { return }
+        guard let generation = beginTerminalIfNeeded() else { return }
+        finishTerminalRun(generation: generation, delegates: mediaSourceDelegatesSnapshot(), error: error)
+    }
+
+    private func finishTerminalRun(
+        generation: UInt64,
+        delegates: [MediaSourceDelegate],
+        error: Error? = nil,
+        nativeAlreadyStopped: Bool = false
+    ) {
+        _ = zoomRequestGate.setEnabled(false)
+        zoomController?.invalidate()
         terminateNativePhotoRequests(.sessionUnavailable)
-        publish(.runtimeError(isRecoverable: false, description: error.localizedDescription))
         setCaptureConnectionsEnabled(false)
-        setLastVideoSampleBuffer(nil)
-        let terminalDelegates = CameraCallbackTransfer(mediaSourceDelegatesSnapshot())
-        sessionOwner.stop(sessionBranchID) {
-            expectStopNotification(generation: terminalGeneration)
+        sessionOwner.stop(sessionBranchID, nativeAlreadyStopped: nativeAlreadyStopped) {
+            expectStopNotification(generation: generation)
         }
         releaseRunAudioLease()
+        if let error { publish(.runtimeError(isRecoverable: false, description: error.localizedDescription)) }
+        else { publish(.didStopRunning) }
+        let delivery = CameraCallbackTransfer(delegates)
         DispatchQueue.main.async {
-            terminalDelegates.value.forEach { $0.mediaSource(self, didFail: error) }
+            if let error { delivery.value.forEach { $0.mediaSource(self, didFail: error) } }
+            else { self.notifyDelegatesOfFinish(delivery.value) }
             self.markTerminalCallbackDelivered()
         }
     }
@@ -2356,6 +2434,18 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
 }
 
 extension CameraSource: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    public func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard output === videoOutput, outputSynchronizer == nil,
+              output.connections.contains(where: { $0 === connection }) else { return }
+        let attachment = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason, attachmentModeOut: nil) as? String
+        let reason: CameraCaptureOutputDrops.Reason
+        if attachment == kCMSampleBufferDroppedFrameReason_FrameWasLate as String { reason = .late }
+        else if attachment == kCMSampleBufferDroppedFrameReason_OutOfBuffers as String { reason = .outOfBuffers }
+        else if attachment == kCMSampleBufferDroppedFrameReason_Discontinuity as String { reason = .discontinuity }
+        else { reason = .unknown }
+        recordCaptureDrop(reason, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+
     public func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
@@ -2449,6 +2539,12 @@ extension CameraSource: AVCaptureMetadataOutputObjectsDelegate {
 
 @available(iOS 11.0, *)
 extension CameraSource: AVCaptureDepthDataOutputDelegate {
+    public func depthDataOutput(_ output: AVCaptureDepthDataOutput, didDrop depthData: AVDepthData,
+                                timestamp: CMTime, connection: AVCaptureConnection, reason: AVCaptureOutput.DataDroppedReason) {
+        guard depthDataOutput === output, outputSynchronizer == nil else { return }
+        recordCaptureDrop(Self.captureDropReason(reason), at: timestamp, depth: true)
+    }
+
     public func depthDataOutput(
         _ output: AVCaptureDepthDataOutput,
         didOutput depthData: AVDepthData,
@@ -2470,12 +2566,16 @@ extension CameraSource: AVCaptureDataOutputSynchronizerDelegate {
               let synchronizedSampleBuffer = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData else {
             return
         }
-        if synchronizedSampleBuffer.sampleBufferWasDropped == false {
+        if synchronizedSampleBuffer.sampleBufferWasDropped {
+            recordCaptureDrop(Self.captureDropReason(synchronizedSampleBuffer.droppedReason), at: synchronizedSampleBuffer.timestamp)
+        } else {
             emit(sampleBuffer: synchronizedSampleBuffer.sampleBuffer, mediaType: .video)
         }
-        if let depthDataOutput,
-           let synchronizedDepth = synchronizedDataCollection.synchronizedData(for: depthDataOutput) as? AVCaptureSynchronizedDepthData,
-           synchronizedDepth.depthDataWasDropped == false, acceptsStreamTime(synchronizedDepth.timestamp) {
+        guard let depthDataOutput,
+              let synchronizedDepth = synchronizedDataCollection.synchronizedData(for: depthDataOutput) as? AVCaptureSynchronizedDepthData else { return }
+        if synchronizedDepth.depthDataWasDropped {
+            recordCaptureDrop(Self.captureDropReason(synchronizedDepth.droppedReason), at: synchronizedDepth.timestamp, depth: true)
+        } else if acceptsStreamTime(synchronizedDepth.timestamp) {
             advancedOutput.emitDepthData(.init(timestamp: synchronizedDepth.timestamp, depthData: synchronizedDepth.depthData, isSynchronized: true))
         }
     }

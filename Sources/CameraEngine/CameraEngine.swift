@@ -113,6 +113,26 @@ public final class CameraEngine {
         )
     }
 
+    public struct PerformanceSnapshot: Sendable {
+        public let capture: CameraFrameDeliverySnapshot
+        public let previewPipelineDrops: Int?
+        public let preview: PreviewSink.DeliverySnapshot?
+        public let recordingPipelineDrops: Int?
+        public let startupAudioPrerollTrimmedCount: Int?
+        public let recordingCadence: RecordingCadence?
+    }
+
+    public var performanceSnapshot: PerformanceSnapshot {
+        let preview = previewController?.previewPipeline
+        let recording = recordingController?.pipeline
+        return PerformanceSnapshot(capture: source.frameDeliverySnapshot,
+            previewPipelineDrops: preview?.pipeline.droppedSourceFrameCount,
+            preview: preview?.previewSink.deliverySnapshot ?? recording?.sharedPreviewDeliverySnapshot,
+            recordingPipelineDrops: recording?.pipeline.droppedSourceFrameCount,
+            startupAudioPrerollTrimmedCount: recording?.recorderSink.startupAudioPrerollTrimmedCount,
+            recordingCadence: recording?.recorderSink.recordingCadence)
+    }
+
     public var recordedClip: RecordedClip? {
         recordingController?.recordedClip
     }

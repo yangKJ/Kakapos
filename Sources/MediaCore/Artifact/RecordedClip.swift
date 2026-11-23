@@ -142,6 +142,18 @@ public struct RecordingCadence: Codable, Equatable, Sendable {
         videoEnd = seconds
     }
 
+    /// 以最终文件轨道为准校准尾部时间，并保留录制时钟的原点。
+    public mutating func calibrateTrackEnds(video: CMTimeRange?, audio: CMTimeRange?, origin: CMTime) {
+        func resolvedEnd(_ range: CMTimeRange?) -> Double? {
+            guard let range, range.start.isNumeric, range.duration.isNumeric, range.duration > .zero,
+                  origin.isNumeric else { return nil }
+            let seconds = (origin + range.end).seconds
+            return seconds.isFinite ? seconds : nil
+        }
+        videoEnd = resolvedEnd(video)
+        audioEnd = resolvedEnd(audio)
+    }
+
     public mutating func recordAudio(seconds: Double, duration: Double) {
         guard seconds.isFinite else { return }
         audioSampleBufferCount += 1

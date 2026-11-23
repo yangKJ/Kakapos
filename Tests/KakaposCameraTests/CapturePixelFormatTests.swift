@@ -13,6 +13,24 @@ import KakaposMediaCore
 import KakaposVideo
 
 final class CapturePixelFormatTests: XCTestCase {
+    func testNativeSDROptInChecksEveryProcessorAndPreservesWideColor() {
+        let videoRange = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let processor = VideoRangePassthrough()
+        let formats = [videoRange, kCVPixelFormatType_32BGRA]
+        let configuration = CameraVideoConfiguration()
+        XCTAssertEqual(configuration.preferringNativeSDR(acceptedBy: []).resolvedPixelFormat(available: formats), videoRange)
+        XCTAssertEqual(configuration.preferringNativeSDR(acceptedBy: [processor]).resolvedPixelFormat(available: formats), videoRange)
+        XCTAssertEqual(configuration.preferringNativeSDR(acceptedBy: [processor, PassthroughFrameProcessor()])
+            .resolvedPixelFormat(available: formats), kCVPixelFormatType_32BGRA)
+        let wide = CameraVideoConfiguration(colorPolicy: .standardDisplayP3)
+        XCTAssertEqual(wide.preferringNativeSDR(acceptedBy: [processor]), wide)
+    }
+
+    private struct VideoRangePassthrough: FrameProcessor, FrameProcessorCapabilityProviding {
+        let capabilities = FrameProcessorCapabilities(acceptedPixelFormats: [.init(ostype: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)])
+        func process(_ frame: MediaFrame, completion: @escaping (Result<MediaFrame, Error>) -> Void) { completion(.success(frame)) }
+    }
+
     func testPreferredPixelFormatsPreserveDefaultsAndHDRRequirements() {
         var configuration = CameraVideoConfiguration()
         let formats: [OSType] = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]

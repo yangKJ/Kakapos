@@ -56,6 +56,22 @@ final class RecordingCadenceTests: XCTestCase {
         XCTAssertEqual(value.audioVideoEndOffsetSeconds ?? 1, -0.02, accuracy: 0.000001)
     }
 
+    func testTrackEndsCalibrateAudioVideoEndOffsetFromFinalAssetTimeRanges() {
+        var value = RecordingCadence()
+        value.recordVideo(seconds: 100, duration: 0.5)
+        value.recordAudio(seconds: 100, duration: 10.8)
+        value.finalizeVideoEnd(seconds: 110.8)
+        XCTAssertEqual(value.audioVideoEndOffsetSeconds ?? -1, 0, accuracy: 0.000001)
+
+        let origin = CMTime(value: 100, timescale: 1)
+        let video = CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 2))
+        let audio = CMTimeRange(start: .zero, duration: CMTime(value: 108, timescale: 10))
+        value.calibrateTrackEnds(video: video, audio: audio, origin: origin)
+        XCTAssertEqual(value.audioVideoEndOffsetSeconds ?? 0, 10.3, accuracy: 0.000001)
+        value.calibrateTrackEnds(video: nil, audio: audio, origin: origin)
+        XCTAssertNil(value.audioVideoEndOffsetSeconds)
+    }
+
     func testRecorderCountsRealAdmissionPressureAndAttachesSnapshot() throws {
         let url = outputURL()
         defer { try? FileManager.default.removeItem(at: url) }

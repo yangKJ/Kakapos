@@ -44,6 +44,40 @@ final class CameraRecoveryPlatformTests: XCTestCase {
         XCTAssertNil(layer.session)
     }
 
+    func testUnexpectedNativeStopEndsPhotoRequestsAndReleasesAudioLease() async throws {
+        let source = try CameraSource(configuration: .init(captureMode: .video))
+        source._detachNativeNotificationsForTesting()
+        let released = RecoveryValue(0)
+        let audio = CameraAudioLeaseCoordinator(activate: { _ in }, deactivate: { released.update { $0 += 1 } })
+        source._useAudioSessionControllerForTesting(CameraAudioSessionController(coordinator: audio))
+        try source._acquireRunAudioForTesting()
+        source._setStateForTesting(.running)
+
+        let photo = CameraPhotoTask<CameraPhotoCaptureArtifact>()
+        let directory = try CameraRecoveryAcceptance.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pending = Task {
+            try await withCheckedThrowingContinuation { continuation in
+                guard photo.begin(continuation) else { return }
+                _ = source._registerPhotoTaskForTesting(.init(outputDirectory: directory), uniqueID: 902, task: photo)
+            }
+        }
+        defer { photo.cancel() }
+        try await CameraRecoveryAcceptance.wait("拍照已进入原生回调等待") { source._nativePhotoRequestCountForTesting == 1 }
+        source._handleNativeSessionStopForTesting()
+        XCTAssertEqual(source._nativePhotoRequestCountForTesting, 0)
+        do {
+            _ = try await pending.value
+            XCTFail("已停止的会话应结束照片等待")
+        } catch {
+            XCTAssertEqual(error as? CameraPhotoCaptureError, .sessionUnavailable)
+        }
+        XCTAssertEqual(released.value, 1)
+        try await CameraRecoveryAcceptance.wait("终态回调已经交付") { !source._terminalHandoffForTesting.isPending }
+        source._setStateForTesting(.running)
+        XCTAssertEqual(source.state, .running)
+    }
+
     func testARResumeUsesHostRunOperation() throws { try CameraRecoveryAcceptance.arResume() }
     func testEmptyAndDynamicObserverRoutes() async throws { try await CameraRecoveryAcceptance.observerRoutes() }
     func testLegacyPhotoWaitsForFinalResultAndKeepsAcceptedDelivery() async throws { try await CameraRecoveryAcceptance.legacyPhotoTerminal() }

@@ -274,6 +274,27 @@ extension RecordingMediaIntegrityTests {
         XCTAssertEqual(AVURLAsset(url: sink.outputURL).duration.seconds, clip.duration.seconds, accuracy: 0.003)
     }
 
+    func testCameraStartupAudioIsBoundedAndClosesOnFirstVideo() throws {
+        let sink = try RecorderSink(outputURL: url(), configuration: .init(includesAudio: true))
+        sink.trimsCaptureStartupAudio = true
+        let packetDuration = 1024.0 / 44_100
+        for index in 0..<140 {
+            append(try audio(Double(index) * packetDuration), to: sink)
+        }
+        XCTAssertEqual(sink.startupAudioPrerollTrimmedCount, 12)
+        XCTAssertEqual(sink.recordingCadence.audioSampleBufferCount, 0)
+        append(try video(0.1), to: sink)
+        XCTAssertEqual(sink.recordingCadence.videoFrameCount, 0)
+        append(try video(3.3), to: sink)
+        append(try audio(3.31), to: sink)
+        let clip = try finish(sink)
+        XCTAssertEqual(sink.startupAudioPrerollTrimmedCount, 140)
+        XCTAssertEqual(clip.recordingCadence?.videoFrameCount, 1)
+        XCTAssertEqual(clip.recordingCadence?.audioSampleBufferCount, 1)
+        XCTAssertEqual(clip.recordingCadence?.droppedAudioBuffers, 0)
+        XCTAssertEqual(try XCTUnwrap(clip.recordingCadence?.audioVideoStartOffsetSeconds), 0.01, accuracy: 0.002)
+    }
+
     func testInitialAudioPrefixStillRequiresVideoAndRetainsOverflowFailure() throws {
         let sink = try RecorderSink(outputURL: url(), configuration: .init(includesAudio: true))
         for index in 0..<13 {

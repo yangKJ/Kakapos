@@ -65,6 +65,25 @@ final class FrameDeliveryAlgorithmTests: XCTestCase {
         XCTAssertNil(sink.snapshot.lastImageWidth)
         XCTAssertEqual(sink.conversionCountsForTesting.converted, 0)
     }
+    func testReceiptClockSurvivesProcessorMetadataReplacementAndReachesPreview() {
+        let received = ProcessInfo.processInfo.systemUptime - 0.025
+        let delivered = expectation(description: "预览收到源时钟")
+        let sink = PreviewSink(frameHandler: { frame in
+            XCTAssertEqual(frame.metadata.receivedHostTimeSeconds, received)
+            delivered.fulfill()
+        })
+        let processor = ClosureFrameProcessor { _, complete in
+            complete(.success(OnlyMetadataFrame(metadata: .init(presentationTime: .zero))))
+        }
+        let input = OnlyMetadataFrame(metadata: .init(presentationTime: .zero, receivedHostTimeSeconds: received))
+        processFrame(using: processor, frame: input) { result in
+            if let output = try? result.get() { sink.consume(output) { _ in } }
+        }
+        wait(for: [delivered], timeout: 2)
+        XCTAssertEqual(sink.deliverySnapshot.deliveredFrameCount, 1)
+        XCTAssertGreaterThanOrEqual(sink.deliverySnapshot.callbackLatencyP95 ?? 0, 0.025)
+    }
+
     func testFinishWaitsForLatestPreviewAndAcknowledgesOnce() throws {
         let queue = DispatchQueue(label: "preview.finish-test")
         queue.suspend()

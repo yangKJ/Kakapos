@@ -149,6 +149,28 @@ public final class PreviewSink: MediaSink {
     private var imageStorage: CGImage?
     private var convertedFrameCount = 0
     private var coalescedFrameCount = 0
+    private var deliveredFrameCount = 0
+    private var recentCallbackLatency: [TimeInterval] = []
+    private var nextLatencyIndex = 0
+
+    public struct DeliverySnapshot: Equatable, Sendable {
+        public let deliveredFrameCount: Int
+        public let coalescedFrameCount: Int
+        public let convertedFrameCount: Int
+        /// 最近最多 120 帧从源收到样本到进入宿主回调的时延。
+        public let callbackLatencyP95: TimeInterval?
+    }
+
+    public var deliverySnapshot: DeliverySnapshot {
+        lock.lock()
+        let counts = (deliveredFrameCount, coalescedFrameCount, convertedFrameCount)
+        let samples = recentCallbackLatency
+        lock.unlock()
+        let sorted = samples.sorted()
+        let p95 = sorted.isEmpty ? nil : sorted[(sorted.count * 95 + 99) / 100 - 1]
+        return DeliverySnapshot(deliveredFrameCount: counts.0, coalescedFrameCount: counts.1,
+            convertedFrameCount: counts.2, callbackLatencyP95: p95)
+    }
     private var isCallbackScheduled = false
     private var finishRequested = false
     private var finishCompletions: [(Result<Void, Error>) -> Void] = []
@@ -342,6 +364,16 @@ public final class PreviewSink: MediaSink {
         }
     }
 
+    private func recordCallbackDelivery(_ frame: MediaFrame) {
+        deliveredFrameCount += 1
+        guard let received = frame.metadata.receivedHostTimeSeconds else { return }
+        let latency = ProcessInfo.processInfo.systemUptime - received
+        guard latency.isFinite, latency >= 0 else { return }
+        if recentCallbackLatency.count < 120 { recentCallbackLatency.append(latency) }
+        else { recentCallbackLatency[nextLatencyIndex] = latency }
+        nextLatencyIndex = (nextLatencyIndex + 1) % 120
+    }
+
     private func drainLatestCallback() {
         lock.lock()
         let callback = (state == .finished || state == .cancelled) ? nil : pendingCallback
@@ -353,6 +385,8 @@ public final class PreviewSink: MediaSink {
                 deliveryFence.lock()
                 lock.lock()
                 let accepts = state != .cancelled && state != .finished && callback.version == lastFrameVersion
+                if accepts { recordCallbackDelivery(callback.frame) }
+                else if state != .cancelled, state != .finished { coalescedFrameCount += 1 }
                 lock.unlock()
                 if accepts {
                     frameHandler?(callback.frame)

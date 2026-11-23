@@ -211,6 +211,12 @@ public struct CameraFrameRateRange: Equatable, Sendable {
     }
 }
 
+public enum CameraVideoBufferSizing: Equatable, Sendable {
+    case automatic
+    case preview
+    case fullResolution
+}
+
 public struct CameraVideoConfiguration: Equatable, Sendable {
     public var formatSelectionPolicy: CameraVideoFormatSelectionPolicy
     /// 传感器格式尺寸，独立于dimensions编码画布及连接旋转。
@@ -228,6 +234,8 @@ public struct CameraVideoConfiguration: Equatable, Sendable {
     public var colorPolicy: VideoExportColorPolicy
     /// 空列表保留默认格式；消费者可优先请求原生双平面，减少采集端转换。
     public var preferredPixelFormats: [OSType]
+    /// 只控制视频数据输出尺寸，照片输出继续按独立配置交付。
+    public var bufferSizing: CameraVideoBufferSizing
 
     public init(
         sessionPreset: AVCaptureSession.Preset = .high,
@@ -243,7 +251,8 @@ public struct CameraVideoConfiguration: Equatable, Sendable {
         colorPolicy: VideoExportColorPolicy = .sourceCompatible,
         preferredPixelFormats: [OSType] = [],
         formatSelectionPolicy: CameraVideoFormatSelectionPolicy = .bestEffort,
-        captureDimensions: CGSize? = nil
+        captureDimensions: CGSize? = nil,
+        bufferSizing: CameraVideoBufferSizing = .automatic
     ) {
         self.formatSelectionPolicy = formatSelectionPolicy
         self.captureDimensions = captureDimensions
@@ -259,6 +268,21 @@ public struct CameraVideoConfiguration: Equatable, Sendable {
         self.preferredStabilizationMode = preferredStabilizationMode
         self.colorPolicy = colorPolicy
         self.preferredPixelFormats = preferredPixelFormats
+        self.bufferSizing = bufferSizing
+    }
+
+    /// SDR 便捷配置。只在处理链逐级显式支持双平面时才优先使用；无处理器时允许直通。
+    public func preferringNativeSDR(acceptedBy processors: [FrameProcessor]) -> CameraVideoConfiguration {
+        guard !colorPolicy.isHDR, colorPolicy != .standardDisplayP3 else { return self }
+        let candidates: [OSType] = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+        let accepted = candidates.filter { candidate in
+            processors.allSatisfy {
+                ($0 as? FrameProcessorCapabilityProviding)?.capabilities.acceptedPixelFormats.contains(.init(ostype: candidate)) == true
+            }
+        }
+        var copy = self
+        copy.preferredPixelFormats = accepted + preferredPixelFormats.filter { !accepted.contains($0) }
+        return copy
     }
 
     public func resolvedPixelFormat(available: [OSType]) -> OSType? {
@@ -308,6 +332,9 @@ public struct CameraPhotoConfiguration: Equatable, Sendable {
     public var generateThumbnail: Bool
     /// 在启动会话和切换设备时准备最大照片尺寸，避免首拍重新配置。
     public var preparesMaximumDimensions: Bool
+    /// 进入支持该能力的拍照会话时提前启用，避免首拍重配。
+    public var preparesAppleProRAW: Bool
+    public var preparesLivePhoto: Bool
     public var photoQualityMode: CameraPhotoQualityMode
     public var deliversDepthData: Bool
     public var deliversPortraitEffectsMatte: Bool
@@ -320,13 +347,17 @@ public struct CameraPhotoConfiguration: Equatable, Sendable {
         preparesMaximumDimensions: Bool = false,
         photoQualityMode: CameraPhotoQualityMode = .balanced,
         deliversDepthData: Bool = false,
-        deliversPortraitEffectsMatte: Bool = false
+        deliversPortraitEffectsMatte: Bool = false,
+        preparesAppleProRAW: Bool = false,
+        preparesLivePhoto: Bool = false
     ) {
         self.sessionPreset = sessionPreset
         self.flashMode = flashMode
         self.isHighResolutionEnabled = isHighResolutionEnabled
         self.generateThumbnail = generateThumbnail
         self.preparesMaximumDimensions = preparesMaximumDimensions
+        self.preparesAppleProRAW = preparesAppleProRAW
+        self.preparesLivePhoto = preparesLivePhoto
         self.photoQualityMode = photoQualityMode
         self.deliversDepthData = deliversDepthData
         self.deliversPortraitEffectsMatte = deliversPortraitEffectsMatte

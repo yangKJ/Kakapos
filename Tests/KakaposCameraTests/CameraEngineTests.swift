@@ -8,6 +8,7 @@ import ImageIO
 @testable import KakaposCamera
 
 final class CameraEngineTests: XCTestCase {
+    #if canImport(UIKit) && !os(watchOS)
     func testDisplayZoomUsesTheActualWideLensAnchor() {
         typealias Profile = CameraDisplayZoomProfile
         XCTAssertEqual(Profile.mainLensMultiplier(index: 1, switchOverFactors: [2, 6]), 0.5)
@@ -18,6 +19,8 @@ final class CameraEngineTests: XCTestCase {
         XCTAssertEqual(profile.rawZoomFactor(forDisplay: 3), 6)
         XCTAssertEqual(profile.displayZoomFactor(forRaw: 2), 1)
     }
+
+    #endif
 
     func testPhotoHardwareBindingSurvivesResourceFactsEncoding() throws {
         let observation = CameraHardwareObservation(point: .photoRequest, hostTimeSeconds: 123,

@@ -11,6 +11,7 @@ import KakaposVideo
 import AVFoundation
 import CoreVideo
 import VideoToolbox
+import Darwin
 
 public final class RecorderSink: MediaSink, @unchecked Sendable {
     public enum RecorderError: LocalizedError {
@@ -20,6 +21,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         case noRecordedMedia
         case outputMissing
         case unsupportedVideoPayload
+        case videoDrainTimedOut
+        case finishWritingTimedOut
 
         public var errorDescription: String? {
             switch self {
@@ -29,6 +32,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             case .noRecordedMedia: return "Recording finished without any media frames."
             case .outputMissing: return "Recording finished without an output media file."
             case .unsupportedVideoPayload: return "Pixel buffers must be provided for recording video frames."
+            case .videoDrainTimedOut: return "Timed out waiting to write the last video sample."
+            case .finishWritingTimedOut: return "Timed out finalizing the recording file."
             }
         }
     }
@@ -45,6 +50,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         public var audioBitRate: Int
         public var audioSampleRate: Double
         public var audioChannelCount: Int
+        public var videoDrainTimeout: TimeInterval
+        public var finishWritingTimeout: TimeInterval
 
         public init(
             dimensions: CGSize? = nil,
@@ -57,7 +64,9 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             audioBitRate: Int = 128_000,
             audioSampleRate: Double = 44_100,
             audioChannelCount: Int = 1,
-            colorPolicy: VideoExportColorPolicy = .sourceCompatible
+            colorPolicy: VideoExportColorPolicy = .sourceCompatible,
+            videoDrainTimeout: TimeInterval = 5,
+            finishWritingTimeout: TimeInterval = 30
         ) {
             self.dimensions = dimensions
             self.bitRate = bitRate
@@ -70,6 +79,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             self.audioBitRate = audioBitRate
             self.audioSampleRate = audioSampleRate
             self.audioChannelCount = audioChannelCount
+            self.videoDrainTimeout = videoDrainTimeout
+            self.finishWritingTimeout = finishWritingTimeout
         }
     }
     public struct Snapshot: Equatable, Sendable {
@@ -166,6 +177,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     public var runtimeErrorHandler: ((Error) -> Void)?
     #if DEBUG
     var _willFinishWritingForTesting: (() -> Void)?
+    var _holdVideoDrainForTesting = false
+    var _finishWritingForTesting: ((@escaping @Sendable () -> Void) -> Void)?
     #endif
     /// 编码器跟不上实时采集时，待处理帧数必须保持有界。
     public var maximumInFlightFrameCount = 6
@@ -223,6 +236,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         summary.summaryText
     }
 
+    private let stagingURL: URL
     private let writer: AVAssetWriter
     private let configuration: Configuration
     private let session = RecordingSession()
@@ -249,6 +263,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     private var pendingVideo: PendingVideo?
     private var videoFormatDescription: CMVideoFormatDescription?
     private var finishingWriter = false
+    private var finishWatchdog: DispatchSourceTimer?
     private var startTime: CMTime?
     private var lastPresentationTime: CMTime?
     private var lastVideoPresentationTime: CMTime?
@@ -260,6 +275,11 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     private var alignmentTimer: DispatchWorkItem?
     private var isFlushing = false
     private var hasAcceptedVideoFrame = false
+    // 相机首帧可能晚于音频回调，预热窗口独立于正式录制的在途上限。
+    private static let captureStartupAudioCapacity = 128
+    var trimsCaptureStartupAudio = false
+    private var audioPrerollTrimmed = 0
+    public var startupAudioPrerollTrimmedCount: Int { onQueueSync { audioPrerollTrimmed } }
     private var finishCompletions: [(Result<RecordedClip, Error>) -> Void] = []
     private var terminalError: Error?
     private let queue = DispatchQueue(label: "com.condy.kakapos.recorder-sink")
@@ -279,8 +299,11 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         }
         self.outputURL = outputURL
         self.configuration = configuration
-        try? FileManager.default.removeItem(at: outputURL)
-        self.writer = try AVAssetWriter(outputURL: outputURL, fileType: fileType)
+        let stagingName = ".kakapos-recording-" + UUID().uuidString
+        let directory = outputURL.deletingLastPathComponent()
+        let staging = directory.appendingPathComponent(stagingName, isDirectory: false)
+        self.stagingURL = outputURL.pathExtension.isEmpty ? staging : staging.appendingPathExtension(outputURL.pathExtension)
+        self.writer = try AVAssetWriter(outputURL: stagingURL, fileType: fileType)
         queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -348,62 +371,99 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     private func finishWhenVideoReady() {
         guard state == .finishing else { return }
         guard pendingVideo != nil, let input = videoInput else { beginWriterFinish(); return }
-        input.requestMediaDataWhenReady(on: queue) {
-            guard self.state == .finishing, !self.finishingWriter else { return }
+        armFinishWatchdog(timeout: configuration.videoDrainTimeout, fallback: 5, error: .videoDrainTimedOut)
+        #if DEBUG
+        if _holdVideoDrainForTesting { return }
+        #endif
+        input.requestMediaDataWhenReady(on: queue) { [weak self, weak input] in
+            guard let self, let input, self.state == .finishing, !self.finishingWriter,
+                  input.isReadyForMoreMediaData else { return }
             do {
-                guard input.isReadyForMoreMediaData else { return }
                 try self.writePendingVideo(until: self.session.mediaEnd)
                 self.beginWriterFinish()
             } catch { self.fail(error) }
         }
-        checkFinishingEncoder()
     }
-    private func checkFinishingEncoder() {
-        queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, self.state == .finishing, !self.finishingWriter else { return }
-            if self.writer.status == .failed { self.fail(self.writer.error ?? RecorderError.outputMissing) }
-            else { self.checkFinishingEncoder() }
+
+    private func armFinishWatchdog(timeout: TimeInterval, fallback: TimeInterval, error: RecorderError) {
+        finishWatchdog?.cancel()
+        let watchdog = DispatchSource.makeTimerSource(queue: queue)
+        let duration = timeout.isFinite && timeout > 0 ? timeout : fallback
+        let wasFinishingWriter = finishingWriter
+        watchdog.schedule(deadline: .now() + duration)
+        watchdog.setEventHandler { [self] in
+            guard state == .finishing, finishingWriter == wasFinishingWriter else { return }
+            if isCancellationRequested() { completeCancellation() }
+            else { fail(writer.error ?? error) }
         }
+        finishWatchdog = watchdog
+        watchdog.resume()
     }
+
     private func beginWriterFinish() {
         guard state == .finishing, !finishingWriter else { return }
         finishingWriter = true
+        armFinishWatchdog(timeout: configuration.finishWritingTimeout, fallback: 30, error: .finishWritingTimedOut)
         if let end = session.mediaEnd, let start = startTime, end > start { writer.endSession(atSourceTime: end) }
         videoInput?.markAsFinished(); audioInput?.markAsFinished()
+        let finished: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.completeWriterFinish() }
+        }
         #if DEBUG
         _willFinishWritingForTesting?()
+        if let finish = _finishWritingForTesting { finish(finished); return }
         #endif
-        self.writer.finishWriting {
-            self.queue.async {
-                guard self.state == .finishing else { return }
-                if self.isCancellationRequested() {
-                    self.completeCancellation()
-                    return
-                }
-                self.session.finalizeCurrentClipIfNeeded()
-                if self.writer.status != .completed {
-                    let error = self.writer.error ?? RecorderError.outputMissing
-                    self.terminalError = error
-                    self.setState(.failed)
-                    self.runtimeErrorHandler?(error)
-                    self.resolveFinishCompletions(with: .failure(error))
-                } else if FileManager.default.fileExists(atPath: self.outputURL.path) {
-                    let clip = self.session.makeRecordedClip(
-                        outputURL: self.outputURL,
-                        fallbackStartedAt: self.startTime,
-                        fallbackEndedAt: self.session.mediaEnd,
-                        recordingCadence: self.recordingCadence
-                    )
-                    self.storeRecordedClip(clip)
-                    self.setState(.finished)
-                    self.resolveFinishCompletions(with: .success(clip))
-                } else {
-                    let error = RecorderError.outputMissing
-                    self.terminalError = error
-                    self.setState(.failed)
-                    self.resolveFinishCompletions(with: .failure(error))
-                }
-            }
+        writer.finishWriting(completionHandler: finished)
+    }
+
+    private func completeWriterFinish() {
+        guard state == .finishing else { return }
+        if isCancellationRequested() { completeCancellation(); return }
+        guard writer.status == .completed else {
+            fail(writer.error ?? RecorderError.outputMissing)
+            return
+        }
+        guard FileManager.default.fileExists(atPath: stagingURL.path) else {
+            fail(RecorderError.outputMissing)
+            return
+        }
+        if configuration.includesVideo, configuration.includesAudio, let origin = startTime {
+            let asset = AVURLAsset(url: stagingURL)
+            let video = asset.tracks(withMediaType: .video).first?.timeRange
+            let audio = asset.tracks(withMediaType: .audio).first?.timeRange
+            updateCadence { $0.calibrateTrackEnds(video: video, audio: audio, origin: origin) }
+        }
+        // 同目录原子发布；旧成片一直保留到新文件封装成功。
+        guard rename(stagingURL.path, outputURL.path) == 0 else {
+            fail(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+            return
+        }
+        finishWatchdog?.cancel(); finishWatchdog = nil
+        session.finalizeCurrentClipIfNeeded()
+        let clip = session.makeRecordedClip(outputURL: outputURL, fallbackStartedAt: startTime,
+            fallbackEndedAt: session.mediaEnd, recordingCadence: recordingCadence)
+        storeRecordedClip(clip)
+        setState(.finished)
+        resolveFinishCompletions(with: .success(clip))
+    }
+
+    private func discardStagedRecording() {
+        finishWatchdog?.cancel(); finishWatchdog = nil
+        alignmentTimer?.cancel(); alignmentTimer = nil
+        pendingFrames.removeAll(); pendingVideo = nil
+        // cancelWriting 可能阻塞。帧入口已关闭，原生清理只持有本次独立的暂存文件。
+        let cleanup = StagedRecordingCleanup(writer: writer, url: stagingURL)
+        DispatchQueue.global(qos: .utility).async { cleanup.discard() }
+    }
+
+    private struct StagedRecordingCleanup: @unchecked Sendable {
+        let writer: AVAssetWriter
+        let url: URL
+
+        func discard() {
+            if writer.status == .writing { writer.cancelWriting() }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -451,13 +511,27 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     }
     private func flushPendingFrames(force: Bool) throws {
         guard !isFlushing, !pendingFrames.isEmpty else { return }
+        let audio = pendingFrames.first(where: isAudioMediaFrame)
+        let aligningCaptureStartup = trimsCaptureStartupAudio && !hasAcceptedVideoFrame
+            && (audioPrerollTrimmed > 0 || pendingFrames.lazy.filter(isAudioMediaFrame).count > maximumInFlightAudioFrameCount)
+        if aligningCaptureStartup, let audio {
+            let firstAudio = frameTime(audio)
+            pendingFrames.removeAll { !isAudioMediaFrame($0) && frameTime($0) < firstAudio }
+        }
         let video = pendingFrames.first { !isAudioMediaFrame($0) }
-        let audio = pendingFrames.first { isAudioMediaFrame($0) }
         guard video != nil || !configuration.includesVideo || (force && hasAcceptedVideoFrame && videoInput != nil) else { return }
         guard force || audio != nil || !configuration.includesAudio else { return }
         alignmentTimer?.cancel(); alignmentTimer = nil
         if let video, let buffer = extractPixelBuffer(video) { try setupVideoIfNeeded(pixelBuffer: buffer) }
         try setupAudioIfNeeded(sampleBuffer: audio.flatMap(extractSampleBuffer))
+        if aligningCaptureStartup, let video {
+            let firstVideo = frameTime(video)
+            pendingFrames.removeAll { frame in
+                guard isAudioMediaFrame(frame), frameTime(frame) < firstVideo else { return false }
+                audioPrerollTrimmed += 1
+                return true
+            }
+        }
         let frames = pendingFrames.enumerated().sorted {
             let a = frameTime($0.element); let b = frameTime($1.element)
             return a == b ? $0.offset < $1.offset : a < b
@@ -479,10 +553,19 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
               !hasAcceptedVideoFrame || session.requiresResume else { return false }
         let audio = isAudioMediaFrame(frame)
         let count = pendingFrames.filter { isAudioMediaFrame($0) == audio }.count
-        if count >= (audio ? maximumInFlightAudioFrameCount : maximumInFlightFrameCount) {
-            if audio { throw MediaCoreError.audioDeliveryOverflow }
-            updateCadence { $0.recordDrop(audio: false) }; droppedFrameHandler?(frame.metadata)
-            return true
+        let isCaptureStartupAudio = audio && trimsCaptureStartupAudio && !hasAcceptedVideoFrame
+        let audioLimit = isCaptureStartupAudio ? Self.captureStartupAudioCapacity : maximumInFlightAudioFrameCount
+        if count >= (audio ? audioLimit : maximumInFlightFrameCount) {
+            if audio {
+                guard isCaptureStartupAudio, let oldestAudio = pendingFrames.firstIndex(where: isAudioMediaFrame) else {
+                    throw MediaCoreError.audioDeliveryOverflow
+                }
+                pendingFrames.remove(at: oldestAudio)
+                audioPrerollTrimmed += 1
+            } else {
+                updateCadence { $0.recordDrop(audio: false) }; droppedFrameHandler?(frame.metadata)
+                return true
+            }
         }
         pendingFrames.append(frame)
         if alignmentTimer == nil {
@@ -503,11 +586,16 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         guard !isCancellationRequested() else { return }
         if state == .failed { throw terminalError ?? RecorderError.noRecordedMedia }
         guard state != .paused else { return }
-        guard state != .cancelled && state != .finished else { return }
+        guard state != .cancelled && state != .finished && state != .failed else { return }
         guard frameTime(frame).isNumeric else { throw NSError(domain: "Kakapos.Recorder", code: -2101, userInfo: [NSLocalizedDescriptionKey: "录制帧时间戳必须为有限时间。"]) }
         if try stageIfNeeded(frame) { return }
         if let sampleBuffer = extractSampleBuffer(frame), CMSampleBufferGetImageBuffer(sampleBuffer) == nil {
             if let resumeInputStart, frameTime(frame) < resumeInputStart { return }
+            if trimsCaptureStartupAudio, let startTime,
+               normalizedPresentationTime(for: frameTime(frame)) < startTime {
+                audioPrerollTrimmed += 1
+                return
+            }
             try appendAudio(sampleBuffer)
             return
         }
@@ -706,11 +794,11 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     }
     var failureError: Error? { onQueueSync { terminalError } }
     private func fail(_ error: Error) {
+        guard state != .finished, state != .failed, state != .cancelled else { return }
         terminalError = error; rejectFurtherFrames()
-        alignmentTimer?.cancel(); alignmentTimer = nil; pendingFrames.removeAll(); pendingVideo = nil
-        if writer.status == .writing { writer.cancelWriting() }
-        try? FileManager.default.removeItem(at: outputURL)
-        setState(.failed); runtimeErrorHandler?(error)
+        setState(.failed)
+        discardStagedRecording()
+        runtimeErrorHandler?(error)
         resolveFinishCompletions(with: .failure(error))
     }
 
@@ -746,10 +834,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
 
     private func completeCancellation() {
         guard state != .finished, state != .cancelled, state != .failed else { return }
-        alignmentTimer?.cancel(); alignmentTimer = nil; pendingFrames.removeAll(); pendingVideo = nil
-        writer.cancelWriting()
-        try? FileManager.default.removeItem(at: outputURL)
         setState(.cancelled)
+        discardStagedRecording()
         storeRecordedClip(nil)
         resolveFinishCompletions(with: .failure(VideoX.Error.exportCancelled))
     }

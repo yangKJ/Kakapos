@@ -251,6 +251,48 @@ final class RecorderSinkRegressionTests: XCTestCase {
         XCTAssertEqual(sink.state, .finished)
     }
 
+    #if DEBUG
+    func testRecordingTimeoutsResolveBothCallersAndPreservePreviousFile() throws {
+        for missingFinalizationCallback in [false, true] {
+            let output = makeOutputURL()
+            let priorFile = Data([1, 2, 3])
+            try priorFile.write(to: output)
+            defer { try? FileManager.default.removeItem(at: output) }
+            let sink = try RecorderSink(outputURL: output, configuration: .init(
+                videoDrainTimeout: missingFinalizationCallback ? 5 : 0.05, finishWritingTimeout: 0.05))
+            sink._holdVideoDrainForTesting = !missingFinalizationCallback
+            var delayedCallback: (@Sendable () -> Void)?
+            if missingFinalizationCallback {
+                sink._finishWritingForTesting = { delayedCallback = $0 }
+            }
+            let consumed = expectation(description: "尾帧已经被接纳")
+            sink.consume(PixelBufferFrame(pixelBuffer: try makePixelBuffer(), metadata: .init(presentationTime: .zero))) {
+                if case .failure(let error) = $0 { XCTFail(String(describing: error)) }
+                consumed.fulfill()
+            }
+            wait(for: [consumed], timeout: 2)
+
+            let stopped = expectation(description: "两个停止请求各收到一次失败")
+            stopped.expectedFulfillmentCount = 2
+            for _ in 0..<2 {
+                sink.finishRecording { result in
+                    switch result {
+                    case .failure(RecorderSink.RecorderError.finishWritingTimedOut): XCTAssertTrue(missingFinalizationCallback)
+                    case .failure(RecorderSink.RecorderError.videoDrainTimedOut): XCTAssertFalse(missingFinalizationCallback)
+                    default: XCTFail("未交付期望的超时结果：\(result)")
+                    }
+                    stopped.fulfill()
+                }
+            }
+            wait(for: [stopped], timeout: 8)
+            delayedCallback?()
+            XCTAssertEqual(sink.snapshot.state, .failed)
+            XCTAssertEqual(try Data(contentsOf: output), priorFile)
+            XCTAssertNil(sink.recordedClip)
+        }
+    }
+    #endif
+
     func testCancelDuringFinishKeepsCancelledTerminalState() throws {
         #if DEBUG
         let sink = try RecorderSink(outputURL: makeOutputURL())

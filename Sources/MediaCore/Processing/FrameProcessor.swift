@@ -81,13 +81,13 @@ public func processFrame(
     frame: MediaFrame,
     completion: @escaping (Result<MediaFrame, Error>) -> Void
 ) -> FrameProcessingOperation? {
-    let actualFormat = extractPixelBuffer(frame).map { FrameFormat(pixelBuffer: $0) } ?? frame.metadata.format
     if let provider = processor as? FrameProcessorCapabilityProviding,
-       let format = actualFormat,
+       let format = extractPixelBuffer(frame).map({ FrameFormat(pixelBuffer: $0) }) ?? frame.metadata.format,
        !provider.capabilities.accepts(format) {
         completion(.failure(FrameProcessorCapabilityError.unsupportedFormat(format)))
         return nil
     }
+    let received = frame.metadata.receivedHostTimeSeconds
     let callbackLock = NSLock()
     var didComplete = false
     let once: (Result<MediaFrame, Error>) -> Void = { result in
@@ -95,7 +95,12 @@ public func processFrame(
         guard !didComplete else { callbackLock.unlock(); return }
         didComplete = true
         callbackLock.unlock()
-        completion(result)
+        completion(result.map { output in
+            guard let received, output.metadata.receivedHostTimeSeconds != received else { return output }
+            var output = output
+            output.metadata.receivedHostTimeSeconds = received
+            return output
+        })
     }
     if let processor = processor as? CancellableFrameProcessor {
         return processor.processCancellable(frame, completion: once)

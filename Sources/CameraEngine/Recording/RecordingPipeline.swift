@@ -308,6 +308,7 @@ public final class RecordingPipeline {
     }
 
     private var previewBranch: RecordingPreviewBranch?
+    public var sharedPreviewDeliverySnapshot: PreviewSink.DeliverySnapshot? { previewBranch?.preview.deliverySnapshot }
     public var previewErrorHandler: ((Error) -> Void)? {
         didSet { previewBranch?.errorHandler = previewErrorHandler }
     }
@@ -333,7 +334,10 @@ public final class RecordingPipeline {
         #endif
         self.recorderSink = try RecorderSink(outputURL: outputURL, fileType: fileType, configuration: effectiveConfiguration)
         #if canImport(UIKit) && !os(watchOS)
-        recorderSink.maximumDuration = (source as? CameraSource)?.configuration.video.maximumCaptureDuration
+        if let camera = source as? CameraSource {
+            recorderSink.maximumDuration = camera.configuration.video.maximumCaptureDuration
+            recorderSink.trimsCaptureStartupAudio = true
+        }
         #endif
         let previewBranch = previewSink.map(RecordingPreviewBranch.init(preview:))
         self.previewBranch = previewBranch

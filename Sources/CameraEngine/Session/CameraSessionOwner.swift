@@ -24,20 +24,21 @@ final class CameraSessionOwner: @unchecked Sendable {
     func start(_ branch: UUID) {
         sync { active.insert(branch); startIfNeeded() }
     }
-    func stop(_ branch: UUID, willStop: () -> Void = {}) {
+    func stop(_ branch: UUID, nativeAlreadyStopped: Bool = false, willStop: () -> Void = {}) {
         sync {
             active.remove(branch)
             guard active.isEmpty, startedByOwner else { return }
             startedByOwner = false
-            if isRunning() { willStop(); stopNative() }
+            if !nativeAlreadyStopped, isRunning() { willStop(); stopNative() }
         }
     }
-    func batch(_ body: () -> Void) {
+    func batch(validating canStart: () -> Bool = { true }, _ body: () -> Void) {
         sync {
             batchDepth += 1
             body()
+            let allowed = canStart()
             batchDepth -= 1
-            startIfNeeded()
+            if allowed { startIfNeeded() }
         }
     }
     private func startIfNeeded() {

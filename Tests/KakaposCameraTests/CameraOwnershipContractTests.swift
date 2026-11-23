@@ -28,6 +28,30 @@ final class CameraOwnershipContractTests: XCTestCase {
         }
         XCTAssertEqual(startedAtDepth, [0])
     }
+    func testRejectedMultiCameraBatchNeverStartsNativeSession() {
+        var starts = 0
+        let owner = CameraSessionOwner(isRunning: { false }, start: { starts += 1 }, stop: {})
+        let front = UUID()
+        let back = UUID()
+        owner.batch(validating: {
+            owner.stop(front)
+            owner.stop(back)
+            return false
+        }) {
+            owner.start(front)
+            owner.start(back)
+        }
+        XCTAssertEqual(starts, 0)
+    }
+
+    #if canImport(UIKit) && !os(watchOS)
+    func testMultiCameraAggregateDistinguishesPartialStartAndFailure() {
+        XCTAssertEqual(MultiCameraSource.aggregateState(front: .running, back: .error), .partial)
+        XCTAssertEqual(MultiCameraSource.aggregateState(front: .running, back: .running), .running)
+        XCTAssertEqual(MultiCameraSource.aggregateState(front: .unauthorized, back: .error), .failed)
+    }
+    #endif
+
     func testBorrowedRunningSessionIsNotStoppedByBranchRelease() {
         var stops = 0
         let owner = CameraSessionOwner(isRunning: { true }, start: { XCTFail("不应重新启动宿主会话") }, stop: { stops += 1 })
