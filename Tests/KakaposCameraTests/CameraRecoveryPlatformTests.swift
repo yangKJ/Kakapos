@@ -78,6 +78,25 @@ final class CameraRecoveryPlatformTests: XCTestCase {
         XCTAssertEqual(source.state, .running)
     }
 
+    func testMediaServicesResetRevokesPreviewOpticsBeforePhotoAdmission() async throws {
+        let source = try CameraSource(configuration: .init(captureMode: .videoWithoutAudio, automaticallyRequestsAuthorization: false))
+        source._setStateForTesting(.running)
+        source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(), mediaType: .video)
+        let oldRevision = source.previewOpticsRevision
+        let reset = NSError(domain: AVFoundationErrorDomain, code: AVError.mediaServicesWereReset.rawValue)
+        NotificationCenter.default.post(name: .AVCaptureSessionRuntimeError, object: source.session,
+            userInfo: [AVCaptureSessionErrorKey: reset])
+
+        // 与原生通知使用同一个会话队列，保证拍照排在重置处理之后。
+        let directory = try CameraRecoveryAcceptance.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            _ = try await source.capturePhoto(request: .init(outputDirectory: directory), expectedPreviewOpticsRevision: oldRevision)
+            XCTFail("媒体服务重置前的预览不能通过拍照准入")
+        } catch is CancellationError { }
+        XCTAssertNotEqual(source.previewOpticsRevision, oldRevision)
+    }
+
     func testCameraEngineRecordingUsesItsConfiguredIngressBudget() throws {
         let directory = try CameraRecoveryAcceptance.directory()
         defer { try? FileManager.default.removeItem(at: directory) }

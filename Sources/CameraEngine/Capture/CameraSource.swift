@@ -2285,8 +2285,16 @@ public final class CameraSource: NSObject, MediaSource, MediaSourceDelegateMulti
         let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
         let isRecoverable = error?.domain == AVFoundationErrorDomain && error?.code == AVError.mediaServicesWereReset.rawValue
         if isRecoverable {
+            frameDeliveryFence.lock()
+            let runGeneration = currentActiveRunGeneration()
+            if runGeneration != nil {
+                // 正在重建的会话不能继续交付旧画面，也不能按旧预览的光学状态拍照。
+                setFramesReady(false, minimumTime: nil)
+                invalidatePreviewOptics()
+            }
+            frameDeliveryFence.unlock()
             publish(.runtimeError(isRecoverable: true, description: error?.localizedDescription))
-            guard let runGeneration = currentActiveRunGeneration(),
+            guard let runGeneration,
                   authorizationStatus == .authorized else { return }
             CameraSessionRecovery.run(isCurrent: { self.isActiveRunGeneration(runGeneration) }, configure: {
                 try self.configureTransaction {
