@@ -122,6 +122,11 @@ public final class CameraRecordingController {
     }
 
     public func stopRecording(completion: @escaping (Result<RecordedClip, Error>) -> Void) {
+        finishPipeline(notify: { $0.segments.last.map(CameraRecordingEvent.clipCompleted) }, completion: completion)
+    }
+
+    private func finishPipeline(notify: @escaping (RecordedClip) -> CameraRecordingEvent?,
+                                completion: @escaping (Result<RecordedClip, Error>) -> Void) {
         let recorder = recorderSink
         pipeline.stop { [weak self] terminal in
             if case .failure(let error) = terminal {
@@ -131,9 +136,7 @@ public final class CameraRecordingController {
                 return
             }
             recorder.finishRecording { [weak self] result in
-                if case .success(let clip) = result {
-                    clip.segments.last.map { self?.emit(.clipCompleted($0)) }
-                }
+                if case .success(let clip) = result, let event = notify(clip) { self?.emit(event) }
                 self?.finishHandler?(result)
                 completion(result)
             }
@@ -145,13 +148,7 @@ public final class CameraRecordingController {
     }
 
     public func finishRecording(completion: @escaping (Result<RecordedClip, Error>) -> Void) {
-        recorderSink.finishRecording { [weak self] result in
-            if case .success(let clip) = result {
-                self?.emit(.clipCountChanged(clip.segments.count))
-            }
-            self?.finishHandler?(result)
-            completion(result)
-        }
+        finishPipeline(notify: { .clipCountChanged($0.segments.count) }, completion: completion)
     }
 
     private func wireEvents() {

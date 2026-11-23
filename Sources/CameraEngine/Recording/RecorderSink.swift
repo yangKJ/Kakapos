@@ -329,6 +329,8 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
     private var inFlightFrameCount = 0
     private var inFlightAudioFrameCount = 0
     public var maximumDuration: CMTime?
+    var maximumDurationReachedHandler: (() -> Void)?
+    private var hasReachedMaximumDuration = false
 
     public init(outputURL: URL, fileType: AVFileType = .mp4, configuration: Configuration = .init()) throws {
         if configuration.includesVideo, configuration.colorPolicy.isHDR, configuration.codec != .hevc {
@@ -678,7 +680,15 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         let progress = session.snapshot()
         let duration = progress.totalDuration + progress.currentClipDuration
         durationChangedHandler?(duration)
-        if let maximumDuration, duration >= maximumDuration { finishRecording { _ in } }
+        guard !hasReachedMaximumDuration, let maximumDuration, duration >= maximumDuration else { return }
+        hasReachedMaximumDuration = true
+        if let maximumDurationReachedHandler {
+            // 达到时限时只保留已经交给录制器的帧，停止等待上游处理。
+            rejectFurtherFrames()
+            maximumDurationReachedHandler()
+        } else {
+            finishRecording { _ in }
+        }
     }
 
     private func setupVideoIfNeeded(pixelBuffer: CVPixelBuffer) throws {

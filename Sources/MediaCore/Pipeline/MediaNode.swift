@@ -205,8 +205,8 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
             let operation = self.operation
             self.operation = nil
             lock.unlock()
-            if case .failure = result { operation?.cancel() }
             completion(result)
+            if case .failure = result { operation?.cancel() }
         }
     }
 

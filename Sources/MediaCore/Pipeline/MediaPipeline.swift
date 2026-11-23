@@ -72,7 +72,7 @@ public final class MediaPipeline: @unchecked Sendable {
     fileprivate struct UnsafeSendableBox<T>: @unchecked Sendable {
         let value: T
     }
-    public enum State: Equatable {
+    public enum State: Equatable, Sendable {
         case idle
         case running
         case paused
@@ -241,6 +241,7 @@ public final class MediaPipeline: @unchecked Sendable {
     private let stateQueue = DispatchQueue(label: "com.condy.kakapos.media-pipeline.state")
     private let lifecycleLock = NSLock()
     private var hasFinished = false
+    private var discardedSourceFrames = false
     private var sourceDrainWatchdog: DispatchWorkItem?
     private var terminalResult: Result<Void, Error>?
     private var stopCompletions: [(Result<Void, Error>) -> Void] = []
@@ -360,11 +361,9 @@ public final class MediaPipeline: @unchecked Sendable {
     }
 
     public func cancel() {
-        guard transitionIfNeeded(from: [.idle, .running, .paused, .finishing], to: .cancelled) else { return }
-        rejectFurtherSourceCallbacks()
-        if controlsSourceLifecycle { source.cancel() }
-        chain.cancel()
-        completeTerminal(.failure(MediaCoreError.processingCancelled))
+        guard completeTerminal(.failure(MediaCoreError.processingCancelled), as: .cancelled,
+                               from: [.idle, .running, .paused, .finishing]) else { return }
+        cancelResources(cancelChain: true)
     }
 
     private func finishChain() {
@@ -373,6 +372,11 @@ public final class MediaPipeline: @unchecked Sendable {
 
     /// 异步 sink 的持久化或编码失败进入同一个失败终态。
     public func fail(with error: Error) { failChain(with: error) }
+
+    /// 当 sink 达到自身截止点时，封装已接纳到 sink 的媒体，停止等待上游帧。
+    @_spi(KakaposRecording) public func finishDiscardingPendingSourceFrames() {
+        finishChainIfPossible(discardingPendingSourceFrames: true)
+    }
 
     private func armSourceDrainWatchdog() {
         guard let timeout = sourceDrainTimeout else { return }
@@ -387,28 +391,27 @@ public final class MediaPipeline: @unchecked Sendable {
         }
     }
 
-    private func failChain(with error: Error, cancelChain: Bool = true, whileDrainingSource: Bool = false) {
-        let errorDescription = Self.errorDescription(for: error)
-        let allowedStates: [State] = [.running, .paused, .idle, .finishing]
-        guard transitionIfNeeded(from: allowedStates, to: .failed, beforeSinkFinish: whileDrainingSource) else { return }
-        stateQueue.sync {
-            _lastErrorDescription = errorDescription
+    private func failChain(with error: Error, cancelChain: Bool = true,
+                           whileDrainingSource: Bool = false, fromSourceFrame: Bool = false) {
+        guard completeTerminal(.failure(error), as: .failed, from: [.running, .paused, .idle, .finishing],
+                               isEligible: {
+                                   (!whileDrainingSource || !hasFinished) && (!fromSourceFrame || !discardedSourceFrames)
+                               }) else { return }
+        cancelResources(cancelChain: cancelChain)
+        DispatchQueue.main.async {
+            self.errorHandler?(error)
         }
+    }
+
+    private func cancelResources(cancelChain: Bool) {
         rejectFurtherSourceCallbacks()
-        if whileDrainingSource {
-            // 超时结果不等待外部处理器的取消回调。先关闭帧入口，再异步撤销媒体资源。
-            let owner = UnsafeSendableBox(value: self)
-            DispatchQueue.global(qos: .userInitiated).async {
-                owner.value.chain.node.cancelDuringSourceDrain()
-                if owner.value.controlsSourceLifecycle { owner.value.source.cancel() }
-            }
+        // 有排空期限的链路先交付终态。第三方 source 或处理器可能阻塞，分别收尾。
+        if sourceDrainTimeout != nil {
+            if controlsSourceLifecycle { DispatchQueue.global(qos: .userInitiated).async { self.source.cancel() } }
+            if cancelChain { DispatchQueue.global(qos: .userInitiated).async { self.chain.node.cancelDuringSourceDrain() } }
         } else {
             if controlsSourceLifecycle { source.cancel() }
             if cancelChain { chain.cancel() }
-        }
-        completeTerminal(.failure(error))
-        DispatchQueue.main.async {
-            self.errorHandler?(error)
         }
     }
 
@@ -435,7 +438,7 @@ public final class MediaPipeline: @unchecked Sendable {
         }
 
         if case .failure(let error) = result {
-            failChain(with: error)
+            failChain(with: error, fromSourceFrame: true)
             return
         }
 
@@ -454,40 +457,54 @@ public final class MediaPipeline: @unchecked Sendable {
         }
     }
 
-    private func finishChainIfPossible() {
-        let shouldFinish = stateQueue.sync { () -> Bool in
-            guard [.idle, .running, .paused, .finishing].contains(_state), !hasFinished else { return false }
+    private func finishChainIfPossible(discardingPendingSourceFrames: Bool = false) {
+        let shouldStopSource = stateQueue.sync { () -> Bool? in
+            guard [.idle, .running, .paused, .finishing].contains(_state), !hasFinished else { return nil }
+            let shouldStopSource = discardingPendingSourceFrames && controlsSourceLifecycle && _state != .finishing
             hasFinished = true
+            discardedSourceFrames = discardingPendingSourceFrames
             sourceDrainWatchdog?.cancel()
             sourceDrainWatchdog = nil
-            return true
+            transitionLocked(to: .finishing)
+            return shouldStopSource
         }
-        guard shouldFinish else { return }
-        _ = transitionIfNeeded(from: [.idle, .running, .paused], to: .finishing)
+        guard let shouldStopSource else { return }
         rejectFurtherSourceCallbacks()
+        if shouldStopSource { DispatchQueue.global(qos: .userInitiated).async { self.source.stop() } }
+        if discardingPendingSourceFrames {
+            DispatchQueue.global(qos: .userInitiated).async { self.chain.node.processorNode.cancelProcessing() }
+        }
         chain.finish { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
-                guard self.transitionIfNeeded(from: [.finishing], to: .finished) else { return }
-                self.completeTerminal(.success(()))
+                self.completeTerminal(.success(()), as: .finished, from: [.finishing])
             case .failure(let error):
                 self.failChain(with: error, cancelChain: false)
             }
         }
     }
 
-    private func completeTerminal(_ result: Result<Void, Error>) {
-        let completions = stateQueue.sync { () -> [(Result<Void, Error>) -> Void] in
-            guard terminalResult == nil else { return [] }
+    @discardableResult
+    private func completeTerminal(_ result: Result<Void, Error>, as state: State, from allowedStates: [State],
+                                  isEligible: () -> Bool = { true }) -> Bool {
+        let description: String?
+        if state == .failed, case .failure(let error) = result { description = Self.errorDescription(for: error) }
+        else { description = nil }
+        let completions = stateQueue.sync { () -> [(Result<Void, Error>) -> Void]? in
+            guard terminalResult == nil, allowedStates.contains(_state), isEligible() else { return nil }
             terminalResult = result
+            _lastErrorDescription = description
+            transitionLocked(to: state)
             sourceDrainWatchdog?.cancel()
             sourceDrainWatchdog = nil
             let completions = stopCompletions
             stopCompletions.removeAll()
             return completions
         }
+        guard let completions else { return false }
         deliverStopCompletions(completions, result: result)
+        return true
     }
 
     private func deliverStopCompletions(_ completions: [(Result<Void, Error>) -> Void], result: Result<Void, Error>) {
@@ -550,21 +567,21 @@ public final class MediaPipeline: @unchecked Sendable {
     }
 
     @discardableResult
-    private func transitionIfNeeded(from allowedStates: [State]?, to newState: State, beforeSinkFinish: Bool = false) -> Bool {
+    private func transitionIfNeeded(from allowedStates: [State]?, to newState: State) -> Bool {
         stateQueue.sync {
-            if beforeSinkFinish, hasFinished { return false }
             if let allowedStates, !allowedStates.contains(_state) {
                 return false
             }
             guard _state != newState else { return false }
-            _state = newState
-            let selfBox = UnsafeSendableBox(value: self)
-            let newStateBox = UnsafeSendableBox(value: newState)
-            DispatchQueue.main.async {
-                selfBox.value.stateHandler?(newStateBox.value)
-            }
+            transitionLocked(to: newState)
             return true
         }
+    }
+
+    private func transitionLocked(to newState: State) {
+        guard _state != newState else { return }
+        _state = newState
+        DispatchQueue.main.async { self.stateHandler?(newState) }
     }
 
     private static func errorDescription(for error: Error) -> String {

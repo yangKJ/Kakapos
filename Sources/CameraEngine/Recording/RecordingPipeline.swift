@@ -6,7 +6,7 @@
 //
 
 import Foundation
-import KakaposMediaCore
+@_spi(KakaposRecording) import KakaposMediaCore
 import KakaposVideo
 import AVFoundation
 
@@ -361,6 +361,10 @@ public final class RecordingPipeline {
         )
         let mediaPipeline = pipeline
         recorderSink.runtimeErrorHandler = { [weak mediaPipeline] error in mediaPipeline?.fail(with: error) }
+        recorderSink.maximumDurationReachedHandler = { [weak mediaPipeline, weak recorderSink] in
+            if let mediaPipeline { mediaPipeline.finishDiscardingPendingSourceFrames() }
+            else { recorderSink?.finishRecording { _ in } }
+        }
     }
 
     public func start() {

@@ -322,11 +322,171 @@ final class RecordingMediaIntegrityTests: XCTestCase {
         enum Failure: Error { case injected }
         let source = ManualCameraSource(); let pipeline = try RecordingPipeline(source: source, outputURL: url())
         let failed = expectation(description: "异步编码错误")
+        let cleanedUp = expectation(description: "源端后台清理完成")
+        source.onCancel = { cleanedUp.fulfill() }
         pipeline.pipeline.errorHandler = { error in XCTAssertTrue(error is Failure); failed.fulfill() }
         pipeline.start(); pipeline.recorderSink.runtimeErrorHandler?(Failure.injected); pipeline.recorderSink.runtimeErrorHandler?(Failure.injected)
-        wait(for: [failed], timeout: 5)
+        wait(for: [failed, cleanedUp], timeout: 5)
         XCTAssertEqual(pipeline.state, .failed); XCTAssertEqual(source.cancels, 1)
     }
+
+    func testBoundedStopPublishesTheFirstFailureOrCancellationBeforeProcessorCleanupReturns() throws {
+        enum Failure: Error { case injected }
+        for terminalState: MediaPipeline.State in [.failed, .cancelled] {
+            for stopFirst in [false, true] {
+                let source = ManualCameraSource()
+                let entered = expectation(description: "处理器已接纳")
+                let cleaning = expectation(description: "外部取消已阻塞")
+                let release = DispatchSemaphore(value: 0)
+                defer { release.signal() }
+                let processor = DeferredRecordingProcessor(onFrame: { entered.fulfill() }, onCancel: {
+                    cleaning.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                })
+                let recording = try RecordingPipeline(source: source, outputURL: url(),
+                    processors: [processor], sourceDrainTimeout: 1)
+                recording.start()
+                source.delegate?.mediaSource(source, didOutput: try video(0))
+                wait(for: [entered], timeout: 2)
+                let finished = expectation(description: "首个终态在释放清理之前交付")
+                finished.expectedFulfillmentCount = 2
+                let askToStop = {
+                    recording.stop { result in
+                        XCTAssertTrue(Thread.isMainThread)
+                        XCTAssertEqual(recording.state, terminalState)
+                        switch (terminalState, result) {
+                        case (.failed, .failure(Failure.injected)),
+                             (.cancelled, .failure(MediaCoreError.processingCancelled)): break
+                        default: XCTFail("终态错误被替换：\(result)")
+                        }
+                        finished.fulfill()
+                    }
+                }
+                if stopFirst { askToStop() }
+                let pipeline = recording.pipeline
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if terminalState == .failed { pipeline.fail(with: Failure.injected) }
+                    else { pipeline.cancel() }
+                }
+                wait(for: [cleaning], timeout: 2)
+                if !stopFirst {
+                    askToStop()
+                }
+                askToStop()
+                wait(for: [finished], timeout: 0.8)
+                processor.completeAll()
+                XCTAssertFalse(FileManager.default.fileExists(atPath: recording.recorderSink.outputURL.path))
+            }
+        }
+    }
+
+    func testDurationLimitSealsOnlyRecorderAcceptedFramesAndReplaysTheSameClip() throws {
+        for sharedSource in [false, true] {
+            for stopFirst in [false, true] {
+                let source = ManualCameraSource()
+                let output = url()
+                let entered = expectation(description: "含截点帧在内的两帧都已接纳")
+                entered.expectedFulfillmentCount = 2
+                let cancelled = expectation(description: "未抵达录制器的帧已取消")
+                let release = DispatchSemaphore(value: 0)
+                defer { release.signal() }
+                let processor = DeferredRecordingProcessor(onFrame: { entered.fulfill() }, onCancel: {
+                    cancelled.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                })
+                let recording = try RecordingPipeline(source: source, outputURL: output, processors: [processor],
+                    controlsSourceLifecycle: !sharedSource, sourceDrainTimeout: 1)
+                let sourceStopped = sharedSource ? nil : expectation(description: "独占的源随录制结束")
+                if let sourceStopped { source.onStop = { sourceStopped.fulfill() } }
+                let controller = CameraRecordingController(existingPipeline: recording)
+                controller.recorderSink.maximumDuration = time(0.02)
+                controller.start()
+                source.delegate?.mediaSource(source, didOutput: try video(0))
+                source.delegate?.mediaSource(source, didOutput: try video(1))
+                wait(for: [entered], timeout: 2)
+
+                let firstStop = stopFirst ? expectation(description: "手动停录与时限共用成片") : nil
+                if let firstStop {
+                    controller.stopRecording { result in
+                        XCTAssertEqual(try? result.get().outputURL, output)
+                        firstStop.fulfill()
+                    }
+                }
+                let finished = expectation(description: "录制管线自动进入完成")
+                recording.pipeline.stateHandler = { if $0 == .finished { finished.fulfill() } }
+                processor.completeFirst()
+                wait(for: [finished, cancelled] + [firstStop, sourceStopped].compactMap { $0 }, timeout: 5)
+                XCTAssertEqual(recording.state, .finished)
+                XCTAssertEqual(controller.state, .finished)
+                XCTAssertEqual(try count(output), 1)
+
+                processor.completeAll()
+                source.delegate?.mediaSource(source, didOutput: try video(2))
+                let replayed = expectation(description: "两种入口返回同一个已发布的片段")
+                replayed.expectedFulfillmentCount = 2
+                let expected = try XCTUnwrap(controller.recordedClip)
+                let match: (Result<RecordedClip, Error>) -> Void = { result in
+                    XCTAssertEqual(try? result.get().outputURL, expected.outputURL)
+                    XCTAssertEqual(try? result.get().duration, expected.duration)
+                    replayed.fulfill()
+                }
+                controller.stopRecording(completion: match)
+                controller.finishRecording(completion: match)
+                wait(for: [replayed], timeout: 2)
+                XCTAssertEqual(source.stops, sharedSource ? 0 : 1)
+                XCTAssertEqual(try count(output), 1)
+            }
+        }
+    }
+
+    func testFrameTimeoutPublishesOriginalErrorBeforeBlockingOperationCancellation() throws {
+        let source = ManualCameraSource()
+        let cleaning = expectation(description: "处理器正在阻塞清理")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let processor = DeferredRecordingProcessor(onFrame: {}, onCancel: {
+            cleaning.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+        })
+        let recording = try RecordingPipeline(source: source, outputURL: url(), processors: [processor],
+            frameProcessingTimeout: 0.15, sourceDrainTimeout: 2)
+        recording.start()
+        source.delegate?.mediaSource(source, didOutput: try video(0))
+        wait(for: [cleaning], timeout: 3)
+        let stopped = expectation(description: "等待停录无需等待处理器清理")
+        recording.stop { result in
+            if case .failure(MediaCoreError.frameProcessingTimedOut) = result {} else { XCTFail("\(result)") }
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 0.8)
+        XCTAssertEqual(recording.state, .failed)
+    }
+
+    #if DEBUG
+    func testDurationLimitSharesWriterFailureAndKeepsExistingDestination() throws {
+        let source = ManualCameraSource()
+        let output = url()
+        let previous = Data([0, 1, 2])
+        try previous.write(to: output)
+        let recording = try RecordingPipeline(source: source, outputURL: output,
+            recorderConfiguration: .init(includesAudio: false, videoDrainTimeout: 0.15))
+        recording.recorderSink.maximumDuration = time(0.02)
+        recording.recorderSink._holdVideoDrainForTesting = true
+        let failed = expectation(description: "自动封装进入写入失败终态")
+        recording.pipeline.stateHandler = { if $0 == .failed { failed.fulfill() } }
+        recording.start()
+        source.delegate?.mediaSource(source, didOutput: try video(0))
+        wait(for: [failed], timeout: 3)
+        let stopped = expectation(description: "手动停录收到自动封装的原始错误")
+        CameraRecordingController(existingPipeline: recording).stopRecording { result in
+            if case .failure(RecorderSink.RecorderError.videoDrainTimedOut) = result {} else { XCTFail("\(result)") }
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 2)
+        XCTAssertNil(recording.recorderSink.recordedClip)
+        XCTAssertEqual(try Data(contentsOf: output), previous)
+    }
+    #endif
 }
 
 private final class OwnedRecordingSourceFrame: MediaFrame {
@@ -376,16 +536,37 @@ private final class DeferredRecordingProcessor: CancellableFrameProcessor {
         lock.unlock()
         accepted.forEach { $0.1(.success($0.0)) }
     }
+
+    func completeFirst() {
+        lock.lock()
+        let first = pending.removeFirst()
+        lock.unlock()
+        first.1(.success(first.0))
+    }
 }
 
 private final class ManualCameraSource: MediaSource {
     weak var delegate: MediaSourceDelegate?
-    var starts = 0; var cancels = 0
+    private let lock = NSLock()
+    private var stopCount = 0
+    private var cancelCount = 0
+    var starts = 0
+    var stops: Int { lock.lock(); defer { lock.unlock() }; return stopCount }
+    var cancels: Int { lock.lock(); defer { lock.unlock() }; return cancelCount }
+    var onStop: (() -> Void)?
+    var onCancel: (() -> Void)?
     func start() { starts += 1 }
     func pause() {}
     func resume() {}
-    func stop() { delegate?.mediaSourceDidFinish(self) }
-    func cancel() { cancels += 1 }
+    func stop() {
+        lock.lock(); stopCount += 1; lock.unlock()
+        delegate?.mediaSourceDidFinish(self)
+        onStop?()
+    }
+    func cancel() {
+        lock.lock(); cancelCount += 1; lock.unlock()
+        onCancel?()
+    }
 }
 extension RecordingMediaIntegrityTests {
     func testAudioOnlyResumeDrainsAcceptedPacketsAtFinish() throws {
