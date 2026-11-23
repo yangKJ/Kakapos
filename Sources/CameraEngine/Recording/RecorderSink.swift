@@ -23,6 +23,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         case unsupportedVideoPayload
         case videoDrainTimedOut
         case finishWritingTimedOut
+        case outputURLInUse
 
         public var errorDescription: String? {
             switch self {
@@ -34,8 +35,42 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             case .unsupportedVideoPayload: return "Pixel buffers must be provided for recording video frames."
             case .videoDrainTimedOut: return "Timed out waiting to write the last video sample."
             case .finishWritingTimedOut: return "Timed out finalizing the recording file."
+            case .outputURLInUse: return "Another recording owns this output path."
             }
         }
+    }
+
+    private final class OutputReservation: Sendable {
+        private final class Registry: @unchecked Sendable {
+            let lock = NSLock()
+            var owners: [String: UUID] = [:]
+        }
+
+        private static let registry = Registry()
+        private let key: String
+        private let owner = UUID()
+
+        init(url: URL) throws {
+            // 原子发布替换目标目录项，解析父目录别名但不跟随目标文件的符号链接。
+            let directory = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let path = directory.appendingPathComponent(url.lastPathComponent).path.precomposedStringWithCanonicalMapping
+            let values = try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            key = values?.volumeSupportsCaseSensitiveNames == false
+                ? path.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX")) : path
+            Self.registry.lock.lock()
+            defer { Self.registry.lock.unlock() }
+            guard Self.registry.owners[key] == nil else { throw RecorderError.outputURLInUse }
+            Self.registry.owners[key] = owner
+        }
+
+        func release() {
+            Self.registry.lock.lock()
+            defer { Self.registry.lock.unlock() }
+            guard Self.registry.owners[key] == owner else { return }
+            Self.registry.owners.removeValue(forKey: key)
+        }
+
+        deinit { release() }
     }
 
     public struct Configuration: Sendable {
@@ -236,6 +271,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         summary.summaryText
     }
 
+    private let outputReservation: OutputReservation
     private let stagingURL: URL
     private let writer: AVAssetWriter
     private let configuration: Configuration
@@ -297,6 +333,7 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
         if configuration.includesVideo, configuration.colorPolicy.isHDR, configuration.codec != .hevc {
             throw VideoExportProfileError.incompatibleHDRCodec
         }
+        outputReservation = try OutputReservation(url: outputURL)
         self.outputURL = outputURL
         self.configuration = configuration
         let stagingName = ".kakapos-recording-" + UUID().uuidString
@@ -820,6 +857,9 @@ public final class RecorderSink: MediaSink, @unchecked Sendable {
             return
         }
         _state = newState
+        if newState == .finished || newState == .cancelled || newState == .failed {
+            outputReservation.release()
+        }
         lifecycleLock.unlock()
         DispatchQueue.main.async {
             self.stateChangedHandler?(newState)

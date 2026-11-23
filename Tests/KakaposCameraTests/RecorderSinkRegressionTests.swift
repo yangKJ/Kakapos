@@ -251,7 +251,74 @@ final class RecorderSinkRegressionTests: XCTestCase {
         XCTAssertEqual(sink.state, .finished)
     }
 
+    func testDestinationReservationUnifiesDirectoryAliasesAndReleasesOnCancellation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = root.appendingPathComponent("recordings", isDirectory: true)
+        let alias = root.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
+        let original = directory.appendingPathComponent("recording.mp4")
+        let throughAlias = alias.appendingPathComponent("recording.mp4")
+        let sink = try RecorderSink(outputURL: original)
+        XCTAssertThrowsError(try RecorderSink(outputURL: throughAlias)) { error in
+            guard case RecorderSink.RecorderError.outputURLInUse = error else {
+                return XCTFail("需要返回目标路径占用错误：\(error)")
+            }
+        }
+
+        let done = expectation(description: "取消完成")
+        sink.cancel()
+        sink.finishRecording { _ in done.fulfill() }
+        wait(for: [done], timeout: 4)
+        XCTAssertEqual(sink.state, .cancelled)
+        XCTAssertNoThrow(try RecorderSink(outputURL: throughAlias))
+    }
+
     #if DEBUG
+    func testDestinationReservationProtectsExistingFileUntilFinalizationCompletes() throws {
+        let output = makeOutputURL()
+        defer { try? FileManager.default.removeItem(at: output) }
+        let previous = Data([1, 2, 3])
+        try previous.write(to: output)
+        let sink = try RecorderSink(outputURL: output)
+        let consumed = expectation(description: "尾帧已受理")
+        sink.consume(PixelBufferFrame(pixelBuffer: try makePixelBuffer(), metadata: .init(presentationTime: .zero))) { result in
+            if case .failure(let error) = result { XCTFail(error.localizedDescription) }
+            consumed.fulfill()
+        }
+        wait(for: [consumed], timeout: 4)
+
+        let finalizing = expectation(description: "已进入封装")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        sink._willFinishWritingForTesting = {
+            finalizing.fulfill()
+            _ = gate.wait(timeout: .now() + 8)
+        }
+        let finished = expectation(description: "成片成功发布")
+        sink.finishRecording { result in
+            if case .failure(let error) = result { XCTFail(error.localizedDescription) }
+            finished.fulfill()
+        }
+        wait(for: [finalizing], timeout: 5)
+        XCTAssertThrowsError(try RecorderSink(outputURL: output)) { error in
+            guard case RecorderSink.RecorderError.outputURLInUse = error else {
+                return XCTFail("需要返回目标路径占用错误：\(error)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: output), previous)
+
+        gate.signal()
+        wait(for: [finished], timeout: 5)
+        XCTAssertEqual(sink.state, .finished)
+        let published = try Data(contentsOf: output)
+        XCTAssertNotEqual(published, previous)
+        let replacement = try RecorderSink(outputURL: output)
+        XCTAssertEqual(try Data(contentsOf: output), published)
+        replacement.cancel()
+    }
+
     func testRecordingTimeoutsResolveBothCallersAndPreservePreviousFile() throws {
         for missingFinalizationCallback in [false, true] {
             let output = makeOutputURL()
