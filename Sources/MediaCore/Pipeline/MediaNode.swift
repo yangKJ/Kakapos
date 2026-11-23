@@ -170,6 +170,7 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
         let processors: [FrameProcessor]
         let consumers: [MediaFrameConsumerNode]
         let completion: (Result<Void, Error>) -> Void
+        let captureOpticsRevision: UInt64?
         let lock = NSLock()
         var operation: FrameProcessingOperation?
         var stage: UInt64 = 0
@@ -182,10 +183,12 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
         var processing = false
         let concurrencyLimit: Int
 
-        init(processors: [FrameProcessor], consumers: [MediaFrameConsumerNode], completion: @escaping (Result<Void, Error>) -> Void) {
+        init(processors: [FrameProcessor], consumers: [MediaFrameConsumerNode],
+             captureOpticsRevision: UInt64?, completion: @escaping (Result<Void, Error>) -> Void) {
             self.processors = processors
             self.concurrencyLimit = processors.compactMap { ($0 as? FrameProcessorCapabilityProviding)?.capabilities.maximumConcurrentFrameCount }.min() ?? Int.max
             self.consumers = consumers
+            self.captureOpticsRevision = captureOpticsRevision
             self.completion = completion
         }
 
@@ -248,7 +251,8 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
 
     func consume(_ frame: MediaFrame, processors: [FrameProcessor], consumers: [MediaFrameConsumerNode], completion: @escaping (Result<Void, Error>) -> Void) {
         let activeProcessors = !processesAudioFrames && isAudioMediaFrame(frame) ? [] : processors
-        let work = Work(processors: activeProcessors, consumers: consumers, completion: completion)
+        let work = Work(processors: activeProcessors, consumers: consumers,
+                        captureOpticsRevision: frame.metadata.cameraOpticsRevision, completion: completion)
         let accepted = configurationLock.withKakaposLock { () -> Bool in
             guard !cancelled else { return false }
             if processesAudioFrames || !isAudioMediaFrame(frame) {
@@ -429,7 +433,11 @@ public final class MediaProcessorNode: MediaOutputNode, MediaFrameConsumerNode, 
 
     private func deliver(_ result: Result<MediaFrame, Error>, work: Work) {
         switch result {
-        case .success(let frame):
+        case .success(var frame):
+            // 采集代际取自入队的源帧，处理器可以重建其余元数据。
+            if let revision = work.captureOpticsRevision, frame.metadata.cameraOpticsRevision != revision {
+                frame.metadata.cameraOpticsRevision = revision
+            }
             transmit(frame, consumers: work.consumers, shouldContinue: { work.isActive }) { self.complete(work, result: $0) }
         case .failure(let error): complete(work, result: .failure(error))
         }

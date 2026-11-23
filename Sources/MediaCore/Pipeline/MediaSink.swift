@@ -180,20 +180,30 @@ public final class PreviewSink: MediaSink {
     private var finishCompletions: [(Result<Void, Error>) -> Void] = []
 
     public private(set) var state: State = .idle
-    public private(set) var lastFrame: MediaFrame?
+    private var lastFrameStorage: MediaFrame?
+    public var lastFrame: MediaFrame? {
+        lock.lock(); defer { lock.unlock() }
+        discardInvalidCachedFramesLocked()
+        return lastFrameStorage
+    }
     /// 显式读取时按需物化；帧回调路径不会主动转换为 CGImage。
     public var lastImage: CGImage? {
         lock.lock()
-        let frame = lastFrame
+        discardInvalidCachedFramesLocked()
+        let frame = lastFrameStorage
         let version = lastFrameVersion
         lock.unlock()
-        guard let frame else { return nil }
-        return try? image(for: frame, version: version)
+        guard let frame, let image = try? image(for: frame, version: version) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        discardInvalidCachedFramesLocked()
+        return acceptsFrameDelivery?(frame.metadata) == false ? nil : image
     }
     public var stateChangedHandler: ((State) -> Void)?
 
     public var snapshot: Snapshot {
         lock.lock()
+        discardInvalidCachedFramesLocked()
+        let lastFrame = lastFrameStorage
         let buffer = lastFrame.flatMap { extractPixelBuffer($0) }
         let width = handler != nil ? buffer.map(CVPixelBufferGetWidth) : (imageVersion == lastFrameVersion ? imageStorage?.width : nil)
         let height = handler != nil ? buffer.map(CVPixelBufferGetHeight) : (imageVersion == lastFrameVersion ? imageStorage?.height : nil)
@@ -262,7 +272,18 @@ public final class PreviewSink: MediaSink {
     @_spi(KakaposCameraPreview) public func setFrameDeliveryCondition(_ condition: @escaping (FrameMetadata) -> Bool) {
         lock.lock()
         acceptsFrameDelivery = condition
+        discardInvalidCachedFramesLocked()
         lock.unlock()
+    }
+
+    private func discardInvalidCachedFramesLocked() {
+        if let lastFrameStorage, acceptsFrameDelivery?(lastFrameStorage.metadata) == false {
+            self.lastFrameStorage = nil
+            lastFrameVersion &+= 1
+            imageVersion = nil
+            imageStorage = nil
+        }
+        if let pendingFrame, acceptsFrameDelivery?(pendingFrame.metadata) == false { self.pendingFrame = nil }
     }
 
     public func consume(_ frame: MediaFrame, completion: @escaping (Result<Void, Error>) -> Void) {
@@ -286,7 +307,7 @@ public final class PreviewSink: MediaSink {
         let replaced = pendingCallback
         if replaced != nil { coalescedFrameCount += 1 }
         lastFrameVersion &+= 1
-        lastFrame = frame
+        lastFrameStorage = frame
         pendingCallback = (frame, lastFrameVersion, completion)
         let schedule = !isCallbackScheduled
         isCallbackScheduled = true
@@ -311,6 +332,7 @@ public final class PreviewSink: MediaSink {
         }
         lock.lock()
         convertedFrameCount += 1
+        discardInvalidCachedFramesLocked()
         if lastFrameVersion == version { imageVersion = version; imageStorage = image }
         lock.unlock()
         return image
@@ -386,6 +408,7 @@ public final class PreviewSink: MediaSink {
 
     private func drainLatestCallback() {
         lock.lock()
+        discardInvalidCachedFramesLocked()
         let callback = (state == .finished || state == .cancelled) ? nil : pendingCallback
         let canRender = callback.map { acceptsFrameDelivery?($0.frame.metadata) != false } ?? false
         pendingCallback = nil

@@ -518,13 +518,18 @@ extension CameraRecoveryPlatformTests {
         let sample = try CameraRecoveryAcceptance.frame()
         let discarded = expectation(description: "已排队的旧处理预览正常归还")
         preview.consume(SampleBufferFrame(sampleBuffer: sample,
-            metadata: .init(presentationTime: .zero, cameraOpticsRevision: oldRevision))) { result in
+            metadata: .init(presentationTime: .zero, frameIndex: 41, cameraOpticsRevision: oldRevision))) { result in
                 if case .failure(let error) = result { XCTFail("\(error)") }
                 discarded.fulfill()
             }
         source._emitForTesting(sampleBuffer: sample, mediaType: .video)
         XCTAssertEqual(source._observerIngressSnapshotForTesting.inFlightFrameCount, 1)
+        XCTAssertNotNil(preview.lastImage)
         source._invalidateMediaResetFramesForTesting()
+        XCTAssertNil(controller.previewSink?.lastFrame)
+        XCTAssertNil(controller.previewSink?.lastImage)
+        XCTAssertNil(preview.snapshot.lastFrameIndex)
+        XCTAssertNil(preview.snapshot.lastImageWidth)
         await fulfillment(of: [discarded], timeout: 2)
         XCTAssertEqual(source._observerIngressSnapshotForTesting.inFlightFrameCount, 0)
         XCTAssertEqual(preview.deliverySnapshot.deliveredFrameCount, 0)
@@ -532,9 +537,50 @@ extension CameraRecoveryPlatformTests {
         source._setStateForTesting(.running)
         source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(1), mediaType: .video)
         preview.consume(SampleBufferFrame(sampleBuffer: sample,
-            metadata: .init(presentationTime: .zero, cameraOpticsRevision: source.previewOpticsRevision))) { _ in }
+            metadata: .init(presentationTime: .zero, frameIndex: 42, cameraOpticsRevision: source.previewOpticsRevision))) { _ in }
         await fulfillment(of: [sourceFrame, renderedFrame], timeout: 2)
         XCTAssertEqual(preview.deliverySnapshot.deliveredFrameCount, 1)
+        XCTAssertEqual(preview.snapshot.lastFrameIndex, 42)
+        XCTAssertNotNil(preview.lastImage)
+    }
+
+    @MainActor
+    func testProcessorCannotLoseOrReplaceCameraRevisionAcrossMediaReset() async throws {
+        for attemptedRevision: UInt64? in [nil, UInt64.max] {
+            let source = try CameraRecoveryAcceptance.source(synthetic: true)
+            let entered = expectation(description: "重置前的帧已进入处理器")
+            let pending = RecoveryValue<(() -> Void)?>(nil)
+            let processor = ClosureFrameProcessor { frame, complete in
+                guard let buffer = extractPixelBuffer(frame) else { return XCTFail("合成帧缺少缓冲") }
+                let output = PixelBufferFrame(pixelBuffer: buffer, metadata: FrameMetadata(
+                    presentationTime: frame.metadata.presentationTime, cameraOpticsRevision: attemptedRevision))
+                if frame.metadata.presentationTime == .zero {
+                    pending.update { $0 = { complete(.success(output)) } }
+                    entered.fulfill()
+                } else {
+                    complete(.success(output))
+                }
+            }
+            let delivered = expectation(description: "宿主收到带正确采集版本的新画面")
+            let preview = CameraPreviewController(source: source, processors: [processor], controlsSourceLifecycle: false,
+                frameHandler: { frame in
+                    XCTAssertEqual(frame.metadata.presentationTime.seconds, 1)
+                    XCTAssertEqual(frame.metadata.cameraOpticsRevision, source.previewOpticsRevision)
+                    delivered.fulfill()
+                })
+            preview.start()
+            defer { preview.stop() }
+            source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(), mediaType: .video)
+            await fulfillment(of: [entered], timeout: 2)
+            source._invalidateMediaResetFramesForTesting()
+            let completeOld = try XCTUnwrap(pending.value)
+            pending.update { $0 = nil }
+            completeOld()
+            source._setStateForTesting(.running)
+            source._emitForTesting(sampleBuffer: try CameraRecoveryAcceptance.frame(1), mediaType: .video)
+            await fulfillment(of: [delivered], timeout: 2)
+            XCTAssertEqual(preview.previewSink?.sink.deliverySnapshot.deliveredFrameCount, 1)
+        }
     }
 
     @MainActor
