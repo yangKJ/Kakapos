@@ -12,6 +12,29 @@ import XCTest
 @testable import KakaposTimeline
 
 final class TimelineCompilationContractTests: XCTestCase {
+    func testCompositionAndNestedLayerEditsInvalidateCompilationWithoutChangingOlderSnapshot() throws {
+        let range = timeRange(0, 2)
+        let effect = EffectLayer(timeRange: range, processor: CompilationMarker(1))
+        let group = GroupLayer(timeRange: range, layers: [effect])
+        let initialSize = CGSize(width: 720, height: 1280)
+        let pipeline = TimelinePipeline(renderSize: initialSize, layers: [group])
+        let first = pipeline.compile(exportProfile: .init(videoCodec: .hevc, colorPolicy: .hdrHLG))
+
+        let nextSize = CGSize(width: 320, height: 240)
+        pipeline.composition.renderSize = nextSize
+        effect.opacity = 0.3
+        XCTAssertEqual(pipeline.summary.compiledSummary.renderSize, nextSize)
+        XCTAssertEqual(first.videoComposition.renderSize, initialSize)
+        XCTAssertEqual(first.resolvedLayers.effectLayers.first?.opacity, 1)
+        let updated = pipeline.compile()
+        XCTAssertEqual(updated.resolvedLayers.effectLayers.first?.opacity, 0.3)
+        XCTAssertEqual(updated.exportProfile.colorPolicy, .hdrHLG)
+
+        group.layers.removeAll()
+        XCTAssertEqual(pipeline.summary.compiledSummary.effectLayerCount, 0)
+        XCTAssertEqual(updated.resolvedLayers.effectLayers.count, 1)
+    }
+
     func testCompilerKeepsMixedLayerTieOrder() throws {
         let range = timeRange(0, 2)
         let image = ImageLayer(image: try makeImage(), timeRange: range)

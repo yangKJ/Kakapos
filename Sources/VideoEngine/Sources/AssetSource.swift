@@ -105,9 +105,7 @@ public final class AssetSource: MediaSource, MediaSourceSnapshotProviding, @unch
     public convenience init?(
         recordedClip: RecordedClip,
         timeRange: CMTimeRange? = nil,
-        videoOutputSettings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ],
+        videoOutputSettings: [String: Any]? = nil,
         audioOutputSettings: [String: Any]? = nil,
         callbackQueue: DispatchQueue = .main
     ) {
@@ -117,11 +115,19 @@ public final class AssetSource: MediaSource, MediaSourceSnapshotProviding, @unch
         self.init(
             asset: asset,
             timeRange: timeRange,
-            videoOutputSettings: videoOutputSettings,
+            videoOutputSettings: videoOutputSettings ?? [
+                kCVPixelBufferPixelFormatTypeKey as String: Self.recordedClipPixelFormat(asset: asset)
+            ],
             audioOutputSettings: audioOutputSettings,
             frameUserInfo: Self.makeRecordedClipUserInfo(recordedClip),
             callbackQueue: callbackQueue
         )
+    }
+
+    private static func recordedClipPixelFormat(asset: AVAsset) -> OSType {
+        let range = try? VideoAssetProfileInspector().inspect(asset).frameFormat.dynamicRange
+        if case .some(.hdr) = range { return kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange }
+        return kCVPixelFormatType_32BGRA
     }
 
     public func start() {

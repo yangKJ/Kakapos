@@ -19,11 +19,15 @@ import AppKit
 #endif
 
 open class TimelineLayer {
-    public var timeRange: CMTimeRange
-    public var layerLevel: Int
-    public var opacity: Float
-    public var transform: CGAffineTransform
-    public var keyframes: [KeyframeAnimation]
+    private(set) var editRevision: UInt64 = 0
+
+    func markEdited() { editRevision &+= 1 }
+
+    public var timeRange: CMTimeRange { didSet { markEdited() } }
+    public var layerLevel: Int { didSet { markEdited() } }
+    public var opacity: Float { didSet { markEdited() } }
+    public var transform: CGAffineTransform { didSet { markEdited() } }
+    public var keyframes: [KeyframeAnimation] { didSet { markEdited() } }
     var evaluationComponents: [TimelineLayerComponent] = []
 
     public init(timeRange: CMTimeRange, layerLevel: Int = 0, opacity: Float = 1, transform: CGAffineTransform = .identity, keyframes: [KeyframeAnimation] = []) {
@@ -69,9 +73,9 @@ internal struct TimelineLayerInheritance {
 public final class ClipLayer: TimelineLayer {
     public let clipSource: AssetClipSource
     public let asset: AVAsset
-    public var sourceTimeRange: CMTimeRange?
-    public var volume: Float
-    public var audioRamps: [AudioVolumeRamp]
+    public var sourceTimeRange: CMTimeRange? { didSet { markEdited() } }
+    public var volume: Float { didSet { markEdited() } }
+    public var audioRamps: [AudioVolumeRamp] { didSet { markEdited() } }
 
     public init(
         asset: AVAsset,
@@ -180,13 +184,13 @@ public enum TimelineTextAnimationStyle: Equatable {
 
 public final class TextLayer: TimelineLayer {
     public let attributedText: NSAttributedString
-    public var frame: CGRect
-    public var animationStyle: TimelineTextAnimationStyle
-    public var contentsScale: CGFloat
-    public var cornerRadius: CGFloat
-    public var masksToBounds: Bool
-    public var backgroundColor: CGColor?
-    public var alignmentMode: CATextLayerAlignmentMode
+    public var frame: CGRect { didSet { markEdited() } }
+    public var animationStyle: TimelineTextAnimationStyle { didSet { markEdited() } }
+    public var contentsScale: CGFloat { didSet { markEdited() } }
+    public var cornerRadius: CGFloat { didSet { markEdited() } }
+    public var masksToBounds: Bool { didSet { markEdited() } }
+    public var backgroundColor: CGColor? { didSet { markEdited() } }
+    public var alignmentMode: CATextLayerAlignmentMode { didSet { markEdited() } }
 
     public init(
         attributedText: NSAttributedString,
@@ -200,7 +204,7 @@ public final class TextLayer: TimelineLayer {
         backgroundColor: CGColor? = nil,
         alignmentMode: CATextLayerAlignmentMode = .left
     ) {
-        self.attributedText = attributedText
+        self.attributedText = NSAttributedString(attributedString: attributedText)
         self.frame = frame
         self.animationStyle = animationStyle
         self.contentsScale = contentsScale
@@ -288,9 +292,9 @@ public final class TextLayer: TimelineLayer {
 public final class AudioLayer: TimelineLayer {
     public let audioSource: AudioClipSource
     public let asset: AVAsset
-    public var sourceTimeRange: CMTimeRange?
-    public var volume: Float
-    public var audioRamps: [AudioVolumeRamp]
+    public var sourceTimeRange: CMTimeRange? { didSet { markEdited() } }
+    public var volume: Float { didSet { markEdited() } }
+    public var audioRamps: [AudioVolumeRamp] { didSet { markEdited() } }
 
     public init(
         asset: AVAsset,
@@ -345,9 +349,9 @@ public final class EffectLayer: TimelineLayer {
         return EffectSource(processor: processor, intensity: intensity)
     }
     public var processor: FrameProcessor? {
-        didSet { effectFactory = nil }
+        didSet { effectFactory = nil; markEdited() }
     }
-    public var intensity: Float
+    public var intensity: Float { didSet { markEdited() } }
 
     public init(timeRange: CMTimeRange, processor: FrameProcessor? = nil, intensity: Float = 1, layerLevel: Int = 0) {
         self.effectFactory = nil
@@ -378,7 +382,7 @@ public final class EffectLayer: TimelineLayer {
 }
 
 public final class GroupLayer: TimelineLayer {
-    public var layers: [TimelineLayer]
+    public var layers: [TimelineLayer] { didSet { markEdited() } }
 
     public init(timeRange: CMTimeRange, layers: [TimelineLayer], layerLevel: Int = 0) {
         self.layers = layers

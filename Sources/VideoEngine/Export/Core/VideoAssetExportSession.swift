@@ -205,9 +205,17 @@ final class VideoAssetExportSession: @unchecked Sendable {
             // 部分来自屏幕录制或照片图库的合法 H.264 素材会被这条隐式合成路径
             // 判为 invalidSourceMedia；直接读取轨道并把 preferredTransform 写回输出即可。
             let readerVideoComposition = configuration.videoComposition
-            let sourcePixelFormat = negotiatedVideoPixelFormat(processors: configuration.videoProcessors,
+            let sourceDynamicRange = (try? VideoAssetProfileInspector().inspect(self.asset).frameFormat.dynamicRange) ?? .unknown
+            let outputPixelFormat = negotiatedVideoPixelFormat(processors: configuration.videoProcessors,
                 fallback: configuration.colorPolicy.pixelBufferFormat, sourceCodec: CMFormatDescriptionGetMediaSubType(sourceFormatHint),
-                sourceDynamicRange: (try? VideoAssetProfileInspector().inspect(self.asset).frameFormat.dynamicRange) ?? .unknown)
+                sourceDynamicRange: sourceDynamicRange)
+            let sourcePixelFormat: OSType
+            if case .hdr = sourceDynamicRange, readerVideoComposition == nil,
+               configuration.videoProcessors.first is StandardDynamicRangeFrameProcessor {
+                sourcePixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else {
+                sourcePixelFormat = outputPixelFormat
+            }
             if let videoComposition = readerVideoComposition {
                 let compositionOutput = AVAssetReaderVideoCompositionOutput(
                     videoTracks: videoTracks,
@@ -299,7 +307,7 @@ final class VideoAssetExportSession: @unchecked Sendable {
                 pixelBufferAdaptor = AVAssetWriterInputPixelBufferAdaptor(
                     assetWriterInput: input,
                     sourcePixelBufferAttributes: [
-                        kCVPixelBufferPixelFormatTypeKey as String: sourcePixelFormat,
+                        kCVPixelBufferPixelFormatTypeKey as String: outputPixelFormat,
                         kCVPixelBufferWidthKey as String: processedPixelBufferSize.width,
                         kCVPixelBufferHeightKey as String: processedPixelBufferSize.height
                     ]

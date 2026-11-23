@@ -48,7 +48,28 @@ public final class TimelinePipeline {
         composition.frameDuration
     }
 
-    private var compiledSnapshot: CompiledTimelineComposition?
+    private struct EditVersion: Equatable {
+        struct Layer: Equatable {
+            let identity: ObjectIdentifier
+            let revision: UInt64
+        }
+
+        let compositionRevision: UInt64
+        let layers: [Layer]
+    }
+
+    private var compiledSnapshot: (version: EditVersion, value: CompiledTimelineComposition)?
+    private var exportProfile: VideoExportProfile = .legacyCompatible
+
+    private func currentEditVersion() -> EditVersion {
+        var layers: [EditVersion.Layer] = []
+        func collect(_ layer: TimelineLayer) {
+            layers.append(.init(identity: ObjectIdentifier(layer), revision: layer.editRevision))
+            (layer as? GroupLayer)?.layers.forEach(collect)
+        }
+        composition.layers.forEach(collect)
+        return EditVersion(compositionRevision: composition.editRevision, layers: layers)
+    }
 
     public var summary: Summary {
         let compiled = currentCompilation()
@@ -90,7 +111,8 @@ public final class TimelinePipeline {
         frameDuration: CMTime = CMTime(value: 1, timescale: 30),
         startTime: CMTime = .zero,
         sourceTimeRange: CMTimeRange? = nil,
-        layerLevel: Int = 0
+        layerLevel: Int = 0,
+        exportProfile: VideoExportProfile? = nil
     ) {
         guard let layer = ClipLayer(
             recordedClip: recordedClip,
@@ -105,20 +127,36 @@ public final class TimelinePipeline {
             frameDuration: frameDuration,
             layers: [layer]
         )
+        if let exportProfile {
+            self.exportProfile = exportProfile
+        } else {
+            switch try? VideoAssetProfileInspector().inspect(layer.asset).frameFormat.dynamicRange {
+            case .some(.hdr(.hlg)): self.exportProfile = .init(videoCodec: .hevc, colorPolicy: .hdrHLG)
+            case .some(.hdr(.pq)): self.exportProfile = .init(videoCodec: .hevc, colorPolicy: .hdrPQ)
+            default: break
+            }
+        }
     }
 
     public func addLayer(_ layer: TimelineLayer) {
         composition.addLayer(layer)
-        compiledSnapshot = nil
     }
 
     public func addTransition(_ transition: Transition) {
         composition.addTransition(transition)
-        compiledSnapshot = nil
     }
 
     /// 每次调用显式生成新的编辑快照；已有任务继续消费其原快照。
-    public func compile(exportProfile: VideoExportProfile = .legacyCompatible) -> CompiledTimelineComposition {
+    public func compile() -> CompiledTimelineComposition {
+        compile(version: currentEditVersion())
+    }
+
+    public func compile(exportProfile: VideoExportProfile) -> CompiledTimelineComposition {
+        self.exportProfile = exportProfile
+        return compile()
+    }
+
+    private func compile(version: EditVersion) -> CompiledTimelineComposition {
         var compiled = composition.compile()
         compiled.exportProfile = exportProfile
         compiled.videoComposition.configureTimelineColor(exportProfile.colorPolicy)
@@ -127,12 +165,14 @@ public final class TimelinePipeline {
             compiled.videoComposition.colorTransferFunction = exportProfile.colorPolicy == .hdrHLG ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_SMPTE_ST_2084_PQ
             compiled.videoComposition.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_2020
         }
-        compiledSnapshot = compiled
+        compiledSnapshot = (version, compiled)
         return compiled
     }
 
     private func currentCompilation() -> CompiledTimelineComposition {
-        compiledSnapshot ?? compile()
+        let version = currentEditVersion()
+        if let compiledSnapshot, compiledSnapshot.version == version { return compiledSnapshot.value }
+        return compile(version: version)
     }
 
     public func makeAssetSources(

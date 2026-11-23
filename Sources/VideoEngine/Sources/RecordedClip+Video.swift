@@ -34,11 +34,10 @@ public extension RecordedClip {
         return generatedPreviewImage(at: duration)
     }
 
+    /// 缺省按成片实际轨道选择解码像素格式，调用者仍可显式提供输出设置。
     func makeAssetSource(
         timeRange: CMTimeRange? = nil,
-        videoOutputSettings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ],
+        videoOutputSettings: [String: Any]? = nil,
         audioOutputSettings: [String: Any]? = nil,
         callbackQueue: DispatchQueue = .main
     ) -> AssetSource? {
@@ -49,6 +48,12 @@ public extension RecordedClip {
             audioOutputSettings: audioOutputSettings,
             callbackQueue: callbackQueue
         )
+    }
+
+    /// 直接交付原始录制文件或按指定色彩策略转码，适合没有时间线合成的导出。
+    func makeDirectExportJob(outputURL: URL, fileType: AVFileType = .mp4, exportProfile: VideoExportProfile) -> ReaderWriterExportJob? {
+        guard let asset else { return nil }
+        return ReaderWriterExportJob(asset: asset, outputURL: outputURL, fileType: fileType, exportProfile: exportProfile)
     }
 }
 

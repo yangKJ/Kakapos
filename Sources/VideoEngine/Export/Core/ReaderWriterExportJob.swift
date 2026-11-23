@@ -528,6 +528,14 @@ public final class ReaderWriterExportJob: @unchecked Sendable {
         }
         let videoSettings = try makeVideoSettings()
         let audioSettings = makeAudioSettings()
+        var processors = videoProcessors
+        if exportProfile.colorPolicy.isHDR {
+            processors.insert(VideoColorConversionProcessor(policy: exportProfile.colorPolicy), at: 0)
+        } else if exportProfile.colorPolicy == .standardBT709, videoComposition == nil,
+                  !(processors.first is StandardDynamicRangeFrameProcessor),
+                  case .some(.hdr) = try? VideoAssetProfileInspector().inspect(asset).frameFormat.dynamicRange {
+            processors.insert(StandardDynamicRangeFrameProcessor(), at: 0)
+        }
         return VideoAssetExportSession.Configuration(
             fileType: fileType,
             shouldOptimizeForNetworkUse: shouldOptimizeForNetworkUse,
@@ -537,9 +545,9 @@ public final class ReaderWriterExportJob: @unchecked Sendable {
             metadata: metadata,
             videoComposition: videoComposition,
             audioMix: audioMix,
-            videoProcessors: exportProfile.colorPolicy.isHDR ? [VideoColorConversionProcessor(policy: exportProfile.colorPolicy)] + videoProcessors : videoProcessors,
+            videoProcessors: processors,
             videoFrameProcessingTimeout: videoFrameProcessingTimeout,
-            videoEncodingStrategy: canCopyCompressedSamples() ? .compressedCopy : (videoProcessors.isEmpty ? .automatic : .encoded),
+            videoEncodingStrategy: canCopyCompressedSamples() ? .compressedCopy : (processors.isEmpty ? .automatic : .encoded),
             performanceAccumulator: performanceAccumulator,
             colorPolicy: exportProfile.colorPolicy,
             videoPrefetchCapacity: exportProfile.videoReadAheadFrameCount,

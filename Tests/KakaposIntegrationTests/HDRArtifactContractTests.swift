@@ -12,6 +12,7 @@ import VideoToolbox
 import XCTest
 
 @testable import Kakapos
+import KakaposCamera
 @testable import KakaposMediaCore
 @testable import KakaposTimeline
 @testable import KakaposVideo
@@ -33,6 +34,59 @@ final class HDRArtifactContractTests: XCTestCase {
 
     func testReaderWriterReencodesPQArtifactWithRealHDRPixels() throws {
         try assertHDRExport(policy: .hdrPQ, transfer: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+    }
+
+    func testRecordedHLGClipSupportsSourceReadbackSDRDeliveryAndHDRTimeline() throws {
+        let source = temporaryURL(extension: "mp4")
+        let sdrURL = temporaryURL(extension: "mp4")
+        let hdrURL = temporaryURL(extension: "mp4")
+        defer { for url in [source, sdrURL, hdrURL] { try? FileManager.default.removeItem(at: url) } }
+
+        let recorder = try RecorderSink(outputURL: source, configuration: .init(codec: .hevc, colorPolicy: .hdrHLG))
+        let buffer = try makeHDRBuffer(transfer: kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+        let count = 3
+        let accepted = expectation(description: "摄像机像素已经进入录制器")
+        accepted.expectedFulfillmentCount = count
+        for index in 0..<count {
+            let timing = FrameMetadata(presentationTime: CMTime(value: Int64(index), timescale: 30), duration: CMTime(value: 1, timescale: 30))
+            recorder.consume(PixelBufferFrame(pixelBuffer: buffer, metadata: timing)) { result in
+                if case .failure(let error) = result { XCTFail(String(describing: error)) }
+                accepted.fulfill()
+            }
+        }
+        wait(for: [accepted], timeout: 5)
+        let finished = expectation(description: "HLG 录制文件已发布")
+        recorder.finishRecording { _ in finished.fulfill() }
+        wait(for: [finished], timeout: 10)
+        let clip = try XCTUnwrap(recorder.recordedClip)
+        let sourceFormat = try XCTUnwrap(clip.makeAssetSource()?.videoOutputSettings[kCVPixelBufferPixelFormatTypeKey as String] as? OSType)
+        XCTAssertEqual(sourceFormat, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        let sourceAsset = try XCTUnwrap(clip.asset)
+        XCTAssertEqual(try VideoAssetProfileInspector().inspect(sourceAsset).frameFormat.dynamicRange, .hdr(.hlg))
+
+        let sdr = try XCTUnwrap(clip.makeDirectExportJob(outputURL: sdrURL, exportProfile: .standardDelivery))
+        let hdr = try XCTUnwrap(clip.makeExportJob(outputURL: hdrURL, renderSize: CGSize(width: 64, height: 64)))
+        for (job, url, range) in [(sdr, sdrURL, FrameDynamicRange.standard), (hdr, hdrURL, .hdr(.hlg))] {
+            let done = expectation(description: "按请求完成色彩交付")
+            job.export { result in
+                if case .failure(let error) = result { XCTFail(String(describing: error)) }
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 15)
+            let asset = AVURLAsset(url: url)
+            XCTAssertEqual(try VideoAssetProfileInspector().inspect(asset).frameFormat.dynamicRange, range)
+            let reader = try AVAssetReader(asset: asset)
+            let format = range == .standard ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            let track = try XCTUnwrap(asset.tracks(withMediaType: .video).first)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: format])
+            guard reader.canAdd(output) else { return XCTFail("无法读回成片像素") }
+            reader.add(output)
+            XCTAssertTrue(reader.startReading())
+            let sample = try XCTUnwrap(output.copyNextSampleBuffer())
+            let pixels = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+            XCTAssertEqual(FrameFormat(pixelBuffer: pixels).dynamicRange, range)
+            if range != .standard { assertHighlight(pixels) }
+        }
     }
 
     func testHDRProcessorFailurePreservesItsOriginalErrorType() throws {

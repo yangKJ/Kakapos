@@ -13,7 +13,8 @@ public extension RecordedClip {
         frameDuration: CMTime = CMTime(value: 1, timescale: 30),
         startTime: CMTime = .zero,
         sourceTimeRange: CMTimeRange? = nil,
-        layerLevel: Int = 0
+        layerLevel: Int = 0,
+        exportProfile: VideoExportProfile? = nil
     ) -> TimelinePipeline? {
         TimelinePipeline(
             recordedClip: self,
@@ -21,7 +22,8 @@ public extension RecordedClip {
             frameDuration: frameDuration,
             startTime: startTime,
             sourceTimeRange: sourceTimeRange,
-            layerLevel: layerLevel
+            layerLevel: layerLevel,
+            exportProfile: exportProfile
         )
     }
 
@@ -36,14 +38,16 @@ public extension RecordedClip {
         frameDuration: CMTime = CMTime(value: 1, timescale: 30),
         startTime: CMTime = .zero,
         sourceTimeRange: CMTimeRange? = nil,
-        layerLevel: Int = 0
+        layerLevel: Int = 0,
+        exportProfile: VideoExportProfile? = nil
     ) -> ReaderWriterExportJob? {
         makeTimelinePipeline(
             renderSize: renderSize,
             frameDuration: frameDuration,
             startTime: startTime,
             sourceTimeRange: sourceTimeRange,
-            layerLevel: layerLevel
+            layerLevel: layerLevel,
+            exportProfile: exportProfile
         )?.makeExportJob(
             outputURL: outputURL,
             fileType: fileType,
@@ -65,14 +69,16 @@ public extension RecordedClip {
         frameDuration: CMTime = CMTime(value: 1, timescale: 30),
         startTime: CMTime = .zero,
         sourceTimeRange: CMTimeRange? = nil,
-        layerLevel: Int = 0
+        layerLevel: Int = 0,
+        exportProfile: VideoExportProfile? = nil
     ) -> TimelineExportTask? {
         makeTimelinePipeline(
             renderSize: renderSize,
             frameDuration: frameDuration,
             startTime: startTime,
             sourceTimeRange: sourceTimeRange,
-            layerLevel: layerLevel
+            layerLevel: layerLevel,
+            exportProfile: exportProfile
         )?.makeExportTask(
             outputURL: outputURL,
             fileType: fileType,

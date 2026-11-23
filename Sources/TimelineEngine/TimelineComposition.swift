@@ -136,10 +136,11 @@ public struct TimelineCompilationSummary {
 }
 
 public final class TimelineComposition {
-    public var renderSize: CGSize
-    public var frameDuration: CMTime
-    public var layers: [TimelineLayer]
-    public var transitions: [Transition]
+    public var renderSize: CGSize { didSet { editRevision &+= 1 } }
+    public var frameDuration: CMTime { didSet { editRevision &+= 1 } }
+    public var layers: [TimelineLayer] { didSet { editRevision &+= 1 } }
+    public var transitions: [Transition] { didSet { editRevision &+= 1 } }
+    private(set) var editRevision: UInt64 = 0
 
     public init(
         renderSize: CGSize = CGSize(width: 720, height: 1280),
